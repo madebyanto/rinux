@@ -114,6 +114,18 @@ impl AddressSpace {
         release_frame(phys).map_err(|_| AddressSpaceError::MapFailed)?;
         Ok(())
     }
+
+    /// Rewrites the write/execute bits of a present user leaf.
+    ///
+    /// A copy-on-write leaf stays read-only even when `writable` is requested,
+    /// so the next write still enters the COW path. Returns `false` when the
+    /// page is not present (a lazy mapping that has not been faulted in yet).
+    pub fn protect_user(&mut self, virt: usize, writable: bool, executable: bool) -> bool {
+        if virt >> PML4_SHIFT != paging::USER_PML4_INDEX {
+            return false;
+        }
+        paging::protect_leaf(self.root, virt, writable, executable)
+    }
 }
 
 impl Drop for AddressSpace {

@@ -25,11 +25,61 @@ pub const MAP_SHARED: u32 = 0x01;
 pub const MAP_PRIVATE: u32 = 0x02;
 pub const MAP_FIXED: u32 = 0x10;
 pub const MAP_ANONYMOUS: u32 = 0x20;
+pub const MAP_POPULATE: u32 = 0x8000;
+
+/// Kernel-private bit distinguishing the `brk` heap from user mappings.
+///
+/// It only participates in [`VmArea::compatible`], so an anonymous `mmap`
+/// placed right above the heap can never coalesce with it and desynchronise
+/// `heap_break` from the mapped range.
+pub const VM_HEAP: u32 = 0x4000_0000;
+
+pub const PROT_ALL: u32 = PROT_READ | PROT_WRITE | PROT_EXEC;
 
 /// Protection of the anonymous heap created by `brk`.
 pub const HEAP_PROT: u32 = PROT_READ | PROT_WRITE;
 /// Flags describing that same heap.
-pub const HEAP_FLAGS: u32 = MAP_PRIVATE | MAP_ANONYMOUS;
+pub const HEAP_FLAGS: u32 = MAP_PRIVATE | MAP_ANONYMOUS | VM_HEAP;
+
+/// User-visible `flags` accepted by anonymous `mmap`.
+pub const MAP_SUPPORTED: u32 = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_POPULATE;
+
+/// Whether `prot` contains only the three supported permission bits.
+pub const fn valid_prot(prot: u32) -> bool {
+    prot & !PROT_ALL == 0
+}
+
+/// The kind of user access a mapping must grant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VmAccess {
+    Read,
+    Write,
+    Execute,
+}
+
+impl VmAccess {
+    /// Classifies a not-present page fault from its error bits.
+    pub const fn from_fault(write: bool, instruction_fetch: bool) -> Self {
+        if instruction_fetch {
+            Self::Execute
+        } else if write {
+            Self::Write
+        } else {
+            Self::Read
+        }
+    }
+}
+
+/// What a not-present fault at an address means for the VMA map.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FaultKind {
+    /// A VMA exists and permits the access: the page can be demand-filled.
+    Demand,
+    /// A VMA exists but its protection rejects the access.
+    Protection,
+    /// No VMA covers the address.
+    Missing,
+}
 
 pub const fn page_align_down(address: usize) -> usize {
     address & !(PAGE_SIZE - 1)
@@ -94,6 +144,18 @@ impl VmArea {
     /// Whether two directly adjacent areas describe the same kind of memory.
     pub const fn compatible(&self, other: &Self) -> bool {
         self.prot == other.prot && self.flags == other.flags
+    }
+
+    /// Whether the area's protection grants `access`.
+    ///
+    /// Writable memory is readable on x86-64, so `PROT_WRITE` also satisfies a
+    /// read; `PROT_NONE` grants nothing.
+    pub const fn allows(&self, access: VmAccess) -> bool {
+        match access {
+            VmAccess::Read => self.prot & (PROT_READ | PROT_WRITE) != 0,
+            VmAccess::Write => self.prot & PROT_WRITE != 0,
+            VmAccess::Execute => self.prot & PROT_EXEC != 0,
+        }
     }
 }
 
@@ -200,6 +262,84 @@ impl VmMap {
         self.areas
             .iter()
             .any(|area| area.overlaps(start, end))
+    }
+
+    /// Whether every byte of `[address, address + length)` is covered by
+    /// areas that grant `access`.
+    ///
+    /// Used for syscall buffers: zero-length ranges are trivially allowed,
+    /// and a range spanning several adjacent areas needs every one of them to
+    /// permit the access.
+    pub fn allows(&self, address: usize, length: usize, access: VmAccess) -> bool {
+        if length == 0 {
+            return true;
+        }
+        let Some(end) = address.checked_add(length) else {
+            return false;
+        };
+        let mut cursor = address;
+        for area in &self.areas {
+            if area.end <= cursor {
+                continue;
+            }
+            if area.start > cursor || !area.allows(access) {
+                return false;
+            }
+            if area.end >= end {
+                return true;
+            }
+            cursor = area.end;
+        }
+        false
+    }
+
+    /// Classifies a single-address fault against the map.
+    pub fn fault_kind(&self, address: usize, access: VmAccess) -> FaultKind {
+        match self.find(address) {
+            None => FaultKind::Missing,
+            Some(area) if area.allows(access) => FaultKind::Demand,
+            Some(_) => FaultKind::Protection,
+        }
+    }
+
+    /// Chooses where a non-fixed anonymous mapping should live.
+    ///
+    /// A page-aligned `hint` inside `[bottom, top)` is honoured when it is
+    /// completely free; otherwise the highest fitting gap is used, exactly
+    /// like a top-down `mmap`.
+    pub fn place_mapping(
+        &self,
+        hint: usize,
+        length: usize,
+        top: usize,
+        bottom: usize,
+    ) -> Option<usize> {
+        if length == 0 || length % PAGE_SIZE != 0 {
+            return None;
+        }
+        if hint % PAGE_SIZE == 0 && hint >= bottom {
+            if let Some(end) = hint.checked_add(length) {
+                if end <= top && !self.overlaps(hint, end) {
+                    return Some(hint);
+                }
+            }
+        }
+        self.find_free_gap(length, PAGE_SIZE, top, bottom)
+    }
+
+    /// Unmaps `[start, end)` and installs a fresh area there.
+    ///
+    /// This is the map half of `MAP_FIXED`; the caller unmaps the
+    /// corresponding page-table leaves itself.
+    pub fn replace_range(
+        &mut self,
+        start: usize,
+        end: usize,
+        prot: u32,
+        flags: u32,
+    ) -> Result<(), VmError> {
+        self.remove_range(start, end)?;
+        self.insert_range(start, end, prot, flags)
     }
 
     /// Inserts `area`, coalescing it with compatible neighbours.

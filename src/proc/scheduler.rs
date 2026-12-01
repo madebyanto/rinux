@@ -1,6 +1,8 @@
 use super::context::{self, Context};
 use super::pid::{Pid, PidAllocator, INIT_PID};
-use super::process::{ExitStatus, InterruptedSyscall, Process, ProcessState, SignalState, TaskEntry};
+use super::process::{
+    ExitStatus, InterruptedSyscall, MapError, Process, ProcessState, SignalState, TaskEntry,
+};
 use super::queue::{ReadyQueue, MAX_PROCESSES};
 use super::reap::ReapList;
 use super::signal::{
@@ -16,7 +18,7 @@ use crate::arch::x86_64::syscall::SyscallFrame;
 use crate::fs::fd::{FdEntry, FdError, FdTable};
 use crate::fs::pipe::PipeDirection;
 use crate::mm::address_space::AddressSpace;
-use crate::mm::vma::VmMap;
+use crate::mm::vma::{self, FaultKind, VmAccess, VmMap};
 use crate::mm::{paging, uaccess};
 use crate::sync::SpinLock;
 use alloc::sync::Arc;
@@ -519,6 +521,59 @@ pub fn resolve_cow_fault(virt_addr: usize) -> bool {
     })
 }
 
+/// Attempts to resolve a not-present user fault by demand paging.
+///
+/// The address must fall inside a VMA that grants `access`; a fresh zeroed
+/// frame is then mapped with that VMA's protection. Returns `false` for
+/// unmapped addresses and for protection violations, leaving them to the
+/// signal path.
+pub fn resolve_demand_fault(virt_addr: usize, access: VmAccess) -> bool {
+    cpu::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let Some(scheduler) = guard.as_mut() else {
+            return false;
+        };
+        let Some(pid) = scheduler.current else {
+            return false;
+        };
+        let Some(process) = scheduler.process_mut(pid) else {
+            return false;
+        };
+        if process.address_space.root() != paging::active_root() {
+            return false;
+        }
+        if process.vma.fault_kind(virt_addr, access) != FaultKind::Demand {
+            return false;
+        }
+        let Some(area) = process.vma.find(virt_addr) else {
+            return false;
+        };
+        let page = vma::page_align_down(virt_addr);
+        process
+            .address_space
+            .map_zeroed_user(page, Process::page_flags(area.prot))
+            .is_ok()
+    })
+}
+
+/// Classifies an unresolved user page fault against the current VMA map.
+///
+/// `None` means there is no current process (the caller then keeps the CPU's
+/// own present bit). Used to distinguish `SEGV_MAPERR` from `SEGV_ACCERR`.
+pub fn classify_page_fault(address: usize, access: VmAccess) -> Option<FaultKind> {
+    cpu::without_interrupts(|| {
+        let guard = SCHEDULER.lock();
+        let scheduler = guard.as_ref()?;
+        let pid = scheduler.current?;
+        let process = scheduler
+            .processes
+            .iter()
+            .flatten()
+            .find(|process| process.pid == pid)?;
+        Some(process.vma.fault_kind(address, access))
+    })
+}
+
 /// Queues `signal` for `target`, waking it when the signal needs service.
 pub fn send_signal(target: Pid, signal: Signal) -> Result<(), SignalError> {
     cpu::without_interrupts(|| {
@@ -635,10 +690,10 @@ pub fn install_signal_action(
     if !action.flags_supported() {
         return Err(SignalError::UnsupportedFlags);
     }
-    if action.is_caught() && !uaccess::program_valid(action.handler as usize, 1) {
+    if action.is_caught() && !current_user_executable(action.handler as usize, 1) {
         return Err(SignalError::InvalidHandler);
     }
-    if action.uses_restorer() && !uaccess::program_valid(action.restorer as usize, 1) {
+    if action.uses_restorer() && !current_user_executable(action.restorer as usize, 1) {
         return Err(SignalError::InvalidHandler);
     }
     let action = SigAction {
@@ -984,6 +1039,87 @@ pub fn current_brk(requested: usize) -> Result<usize, SchedulerError> {
             .ok_or(SchedulerError::NoCurrentProcess)?;
         Ok(process.brk(requested))
     })
+}
+
+/// Installs an anonymous mapping on the running process.
+pub fn current_mmap(
+    address: usize,
+    length: usize,
+    prot: u32,
+    flags: u32,
+) -> Result<usize, MapError> {
+    current_process_mut(|process| process.mmap(address, length, prot, flags))
+}
+
+/// Removes a mapping from the running process.
+pub fn current_munmap(address: usize, length: usize) -> Result<(), MapError> {
+    current_process_mut(|process| process.munmap(address, length))
+}
+
+/// Changes the protection of a mapping on the running process.
+pub fn current_mprotect(address: usize, length: usize, prot: u32) -> Result<(), MapError> {
+    current_process_mut(|process| process.mprotect(address, length, prot))
+}
+
+fn current_process_mut<T>(
+    operation: impl FnOnce(&mut Process) -> Result<T, MapError>,
+) -> Result<T, MapError> {
+    cpu::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let scheduler = guard.as_mut().ok_or(MapError::Invalid)?;
+        let pid = scheduler.current.ok_or(MapError::Invalid)?;
+        let process = scheduler.process_mut(pid).ok_or(MapError::Invalid)?;
+        operation(process)
+    })
+}
+
+/// Whether the running process's VMA map allows `[address, address + length)`
+/// to be accessed through a syscall buffer.
+///
+/// Falls back to the fixed user layout when no process is current (kernel
+/// threads and host tests), so the legacy helpers keep behaving as before.
+pub fn current_user_allows(address: usize, length: usize, access: VmAccess) -> bool {
+    let mapped = cpu::without_interrupts(|| {
+        let guard = SCHEDULER.lock();
+        let scheduler = guard.as_ref()?;
+        let pid = scheduler.current?;
+        let process = scheduler
+            .processes
+            .iter()
+            .flatten()
+            .find(|process| process.pid == pid)?;
+        Some(match access {
+            VmAccess::Read => uaccess::readable(&process.vma, address, length),
+            VmAccess::Write => uaccess::writable(&process.vma, address, length),
+            VmAccess::Execute => uaccess::executable(&process.vma, address, length),
+        })
+    });
+    match mapped {
+        Some(allowed) => allowed,
+        None => match access {
+            VmAccess::Read => uaccess::range_valid(address, length),
+            VmAccess::Write => uaccess::range_valid(address, length),
+            VmAccess::Execute => {
+                uaccess::program_valid(address, length)
+                    || uaccess::trampoline_valid(address, length)
+            }
+        },
+    }
+}
+
+/// [`current_user_allows`] specialised for readable buffers.
+pub fn current_user_readable(address: usize, length: usize) -> bool {
+    current_user_allows(address, length, VmAccess::Read)
+}
+
+/// [`current_user_allows`] specialised for writable buffers.
+pub fn current_user_writable(address: usize, length: usize) -> bool {
+    current_user_allows(address, length, VmAccess::Write)
+}
+
+/// [`current_user_allows`] specialised for executable addresses.
+pub fn current_user_executable(address: usize, length: usize) -> bool {
+    current_user_allows(address, length, VmAccess::Execute)
 }
 
 /// Installs fd 0/1/2 for the running process.

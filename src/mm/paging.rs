@@ -79,6 +79,41 @@ pub fn unmap(virt: usize) -> Result<usize, MapError> {
     unmap_in(active_root(), virt)
 }
 
+/// Rewrites the protection bits of a present leaf page.
+///
+/// A copy-on-write leaf stays read-only even when `writable` is requested, so
+/// the write fault path still gets a chance to make a private copy. Returns
+/// `false` when no present page covers `virt`.
+pub(super) fn protect_leaf(
+    root: usize,
+    virt: usize,
+    writable: bool,
+    executable: bool,
+) -> bool {
+    let Ok(slot) = leaf_slot_in(root, virt) else {
+        return false;
+    };
+    let entry = read_entry(slot);
+    if (entry & PRESENT) == 0 {
+        return false;
+    }
+    let mut updated = if writable && !is_cow(entry) {
+        entry | WRITABLE
+    } else {
+        entry & !WRITABLE
+    };
+    if executable {
+        updated &= !NO_EXECUTE;
+    } else {
+        updated |= NO_EXECUTE;
+    }
+    write_entry(slot, updated);
+    if root == active_root() {
+        cpu::invlpg(virt);
+    }
+    true
+}
+
 /// Removes a 4 KiB page mapping from the given P4 root.
 pub fn unmap_in(root: usize, virt: usize) -> Result<usize, MapError> {
     let slot = leaf_slot_in(root, virt)?;

@@ -1,6 +1,7 @@
 use hosttest::vma::{
-    page_align_down, page_align_up, HeapResize, VmArea, VmError, VmMap, HEAP_FLAGS, HEAP_PROT,
-    MAP_ANONYMOUS, MAP_PRIVATE, PAGE_SIZE, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
+    page_align_down, page_align_up, valid_prot, FaultKind, HeapResize, VmAccess, VmArea, VmError,
+    VmMap, HEAP_FLAGS, HEAP_PROT, MAP_ANONYMOUS, MAP_FIXED, MAP_POPULATE, MAP_PRIVATE,
+    MAP_SUPPORTED, PAGE_SIZE, PROT_ALL, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
 };
 
 const BASE: usize = 0x0000_0080_0000_0000;
@@ -364,4 +365,190 @@ fn committed_resize_reports_no_change_for_same_page() {
     );
     map.commit_heap_resize(&plan).unwrap();
     assert_eq!(map.find(HEAP).unwrap().end, HEAP + 0x8000);
+}
+
+#[test]
+fn valid_prot_accepts_only_the_three_permission_bits() {
+    assert!(valid_prot(PROT_NONE));
+    assert!(valid_prot(PROT_READ));
+    assert!(valid_prot(PROT_READ | PROT_WRITE));
+    assert!(valid_prot(PROT_ALL));
+    assert!(!valid_prot(0x8));
+    assert!(!valid_prot(PROT_READ | 0x8000_0000));
+}
+
+#[test]
+fn mmap_flag_set_excludes_kernel_and_unknown_bits() {
+    assert_eq!(MAP_SUPPORTED, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_POPULATE);
+    assert_eq!(MAP_SUPPORTED & 0x4000_0000, 0);
+    assert_eq!(MAP_FIXED, 0x10);
+    assert_eq!(MAP_POPULATE, 0x8000);
+}
+
+#[test]
+fn vma_access_follows_read_write_execute_rules() {
+    let rw = VmArea::new(BASE, BASE + PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE).unwrap();
+    let ro = VmArea::new(BASE, BASE + PAGE_SIZE, PROT_READ, MAP_PRIVATE).unwrap();
+    let rx = VmArea::new(BASE, BASE + PAGE_SIZE, PROT_READ | PROT_EXEC, MAP_PRIVATE).unwrap();
+    let none = VmArea::new(BASE, BASE + PAGE_SIZE, PROT_NONE, MAP_PRIVATE).unwrap();
+    let wo = VmArea::new(BASE, BASE + PAGE_SIZE, PROT_WRITE, MAP_PRIVATE).unwrap();
+
+    assert!(rw.allows(VmAccess::Read));
+    assert!(rw.allows(VmAccess::Write));
+    assert!(!rw.allows(VmAccess::Execute));
+
+    assert!(ro.allows(VmAccess::Read));
+    assert!(!ro.allows(VmAccess::Write));
+    assert!(!ro.allows(VmAccess::Execute));
+
+    assert!(rx.allows(VmAccess::Read));
+    assert!(!rx.allows(VmAccess::Write));
+    assert!(rx.allows(VmAccess::Execute));
+
+    assert!(!none.allows(VmAccess::Read));
+    assert!(!none.allows(VmAccess::Write));
+    assert!(!none.allows(VmAccess::Execute));
+
+    // x86-64 grants reads on writable PTEs.
+    assert!(wo.allows(VmAccess::Read));
+    assert!(wo.allows(VmAccess::Write));
+    assert!(!wo.allows(VmAccess::Execute));
+}
+
+#[test]
+fn fault_classification_distinguishes_missing_protection_and_demand() {
+    let map = map_with(&[
+        (BASE, BASE + PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE),
+        (BASE + PAGE_SIZE, BASE + 2 * PAGE_SIZE, PROT_NONE, MAP_PRIVATE),
+    ]);
+
+    assert_eq!(
+        map.fault_kind(BASE + 16, VmAccess::Read),
+        FaultKind::Demand
+    );
+    assert_eq!(
+        map.fault_kind(BASE + 16, VmAccess::Write),
+        FaultKind::Demand
+    );
+    assert_eq!(
+        map.fault_kind(BASE + 16, VmAccess::Execute),
+        FaultKind::Protection
+    );
+    assert_eq!(
+        map.fault_kind(BASE + PAGE_SIZE, VmAccess::Read),
+        FaultKind::Protection,
+        "PROT_NONE faults are protection violations, reported as SEGV_ACCERR"
+    );
+    assert_eq!(
+        map.fault_kind(BASE + 2 * PAGE_SIZE, VmAccess::Read),
+        FaultKind::Missing,
+        "an unmapped hole is reported as SEGV_MAPERR"
+    );
+}
+
+#[test]
+fn access_classification_from_fault_bits() {
+    assert_eq!(VmAccess::from_fault(false, false), VmAccess::Read);
+    assert_eq!(VmAccess::from_fault(true, false), VmAccess::Write);
+    assert_eq!(VmAccess::from_fault(false, true), VmAccess::Execute);
+    assert_eq!(VmAccess::from_fault(true, true), VmAccess::Execute);
+}
+
+#[test]
+fn map_allows_requires_every_byte_to_be_permitted() {
+    let map = map_with(&[
+        (BASE, BASE + PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE),
+        (BASE + PAGE_SIZE, BASE + 2 * PAGE_SIZE, PROT_READ, MAP_PRIVATE),
+    ]);
+    assert!(map.allows(BASE, PAGE_SIZE, VmAccess::Write));
+    assert!(!map.allows(BASE, 2 * PAGE_SIZE, VmAccess::Write));
+    assert!(map.allows(BASE, 2 * PAGE_SIZE, VmAccess::Read));
+    assert!(!map.allows(BASE, 3 * PAGE_SIZE, VmAccess::Read));
+    assert!(map.allows(BASE + 0x10_0000, 0, VmAccess::Write));
+    assert!(!map.allows(usize::MAX, 2, VmAccess::Read));
+}
+
+const ARENA_TOP: usize = BASE + 0x100_0000;
+const ARENA_BOTTOM: usize = BASE + 0x10000;
+
+#[test]
+fn place_mapping_honours_a_free_aligned_hint() {
+    let map = map_with(&[(ARENA_BOTTOM, ARENA_BOTTOM + PAGE_SIZE, PROT_READ, MAP_PRIVATE)]);
+    let hint = ARENA_BOTTOM + 0x10_000;
+    assert_eq!(
+        map.place_mapping(hint, PAGE_SIZE, ARENA_TOP, ARENA_BOTTOM),
+        Some(hint)
+    );
+}
+
+#[test]
+fn place_mapping_falls_back_to_top_down_when_the_hint_is_unusable() {
+    let map = map_with(&[(ARENA_TOP - 0x2000, ARENA_TOP, PROT_READ, MAP_PRIVATE)]);
+
+    // Occupied hint.
+    assert_eq!(
+        map.place_mapping(ARENA_TOP - PAGE_SIZE, PAGE_SIZE, ARENA_TOP, ARENA_BOTTOM),
+        Some(ARENA_TOP - 0x3000)
+    );
+    // Misaligned hint.
+    assert_eq!(
+        map.place_mapping(ARENA_BOTTOM + 1, PAGE_SIZE, ARENA_TOP, ARENA_BOTTOM),
+        Some(ARENA_TOP - 0x3000)
+    );
+    // Hint below the arena floor is ignored.
+    assert_eq!(
+        map.place_mapping(BASE, PAGE_SIZE, ARENA_TOP, ARENA_BOTTOM),
+        Some(ARENA_TOP - 0x3000)
+    );
+    // No room at all.
+    assert_eq!(
+        map.place_mapping(0, ARENA_TOP - ARENA_BOTTOM, ARENA_TOP, ARENA_BOTTOM),
+        None
+    );
+}
+
+#[test]
+fn place_mapping_rejects_misaligned_lengths() {
+    let map = VmMap::new();
+    assert_eq!(map.place_mapping(0, 0, ARENA_TOP, ARENA_BOTTOM), None);
+    assert_eq!(
+        map.place_mapping(0, PAGE_SIZE + 1, ARENA_TOP, ARENA_BOTTOM),
+        None
+    );
+}
+
+#[test]
+fn replace_range_splits_and_replaces_the_middle() {
+    let mut map = map_with(&[(BASE, BASE + 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE)]);
+
+    map.replace_range(
+        BASE + 0x1000,
+        BASE + 0x2000,
+        PROT_READ | PROT_EXEC,
+        MAP_PRIVATE | MAP_ANONYMOUS,
+    )
+    .unwrap();
+
+    assert_eq!(map.len(), 3);
+    assert_eq!(map.areas()[0].start, BASE);
+    assert_eq!(map.areas()[0].end, BASE + 0x1000);
+    assert_eq!(map.areas()[0].prot, PROT_READ | PROT_WRITE);
+    assert_eq!(map.areas()[1].prot, PROT_READ | PROT_EXEC);
+    assert_eq!(map.areas()[1].start, BASE + 0x1000);
+    assert_eq!(map.areas()[1].end, BASE + 0x2000);
+    assert_eq!(map.areas()[2].start, BASE + 0x2000);
+    assert_eq!(map.areas()[2].end, BASE + 0x4000);
+}
+
+#[test]
+fn replace_range_maps_previously_unmapped_space() {
+    let mut map = VmMap::new();
+    map.replace_range(BASE, BASE + PAGE_SIZE, PROT_READ, MAP_PRIVATE)
+        .unwrap();
+    assert_eq!(map.areas()[0].start, BASE);
+    assert_eq!(map.areas()[0].end, BASE + PAGE_SIZE);
+    assert_eq!(
+        map.replace_range(BASE, BASE, PROT_READ, MAP_PRIVATE),
+        Err(VmError::InvalidRange)
+    );
 }

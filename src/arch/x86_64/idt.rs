@@ -2,6 +2,7 @@ use super::cpu;
 use super::frame::UserContext;
 use super::pic;
 use crate::mm::fault::PageFaultError;
+use crate::mm::vma::{FaultKind, VmAccess};
 use crate::proc::scheduler;
 use crate::proc::signal::{self, HardwareFault, Siginfo, Signal};
 use crate::sync::SpinLock;
@@ -271,12 +272,21 @@ fn user_fault_signal(frame: &TrapFrame) -> Option<(Signal, Siginfo)> {
         BREAKPOINT => HardwareFault::Breakpoint,
         INVALID_OPCODE => HardwareFault::InvalidOpcode,
         ALIGNMENT_CHECK => HardwareFault::AlignmentCheck,
-        PAGE_FAULT => HardwareFault::PageFault {
-            // A missing translation is MAPERR; a present page that rejects
-            // the access (protection, reserved bits, NX) is ACCERR.
-            present: PageFaultError::new(frame.error_code).present(),
-            address: cpu::read_cr2(),
-        },
+        PAGE_FAULT => {
+            // A missing translation is MAPERR, a present page that rejects the
+            // access (protection, reserved bits, NX) is ACCERR. A `PROT_NONE`
+            // region is represented by absent PTEs, so ask the VMA map whether
+            // the fault is actually a protection violation.
+            let error = PageFaultError::new(frame.error_code);
+            let address = cpu::read_cr2();
+            let access = VmAccess::from_fault(error.write(), error.instruction_fetch());
+            let present = error.present()
+                || matches!(
+                    scheduler::classify_page_fault(address as usize, access),
+                    Some(FaultKind::Protection)
+                );
+            HardwareFault::PageFault { present, address }
+        }
         _ => return None,
     };
     Some(signal::hardware_fault_signal(fault, frame.rip))
@@ -292,7 +302,8 @@ fn deliver_pending(frame: &mut TrapFrame) {
     context.write_to_trap_frame(frame);
 }
 
-/// Handles a COW write fault before the fatal exception path runs.
+/// Handles a copy-on-write write fault or a demand-paged access before the
+/// fatal exception path runs.
 ///
 /// Returning `true` leaves the trap frame untouched so `iretq` retries the
 /// faulting instruction. Kernel-origin faults are included because syscalls
@@ -302,10 +313,17 @@ fn try_resolve_page_fault(frame: &TrapFrame) -> bool {
         return false;
     }
     let error = PageFaultError::new(frame.error_code);
-    if !error.is_cow_candidate() {
+    let address = cpu::read_cr2() as usize;
+    if error.is_cow_candidate() {
+        return scheduler::resolve_cow_fault(address);
+    }
+    // Only a genuinely missing translation can be demand-filled. Reserved-bit
+    // faults and present-page faults (NX, write-protect) stay fatal.
+    if error.present() || error.reserved() {
         return false;
     }
-    scheduler::resolve_cow_fault(cpu::read_cr2() as usize)
+    let access = VmAccess::from_fault(error.write(), error.instruction_fetch());
+    scheduler::resolve_demand_fault(address, access)
 }
 
 fn handle_exception(frame: &TrapFrame) -> ! {

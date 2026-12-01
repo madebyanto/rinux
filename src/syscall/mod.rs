@@ -14,6 +14,8 @@ use crate::fs::fd::{FdEntry, FdError};
 use crate::fs::pipe::{self, PipeDirection};
 use crate::fs::vfs::{FileType, VfsError};
 use crate::mm::uaccess;
+use crate::mm::vma;
+use crate::proc::process::MapError;
 use crate::proc::scheduler::{self, ForkError, SchedulerError, SignalError, WaitResult};
 use crate::proc::signal::{
     self, SigAction, SigSet, Signal, SignalFrame, StackRange,
@@ -65,6 +67,9 @@ fn dispatch(frame: &mut SyscallFrame) -> u64 {
         Some(abi::Syscall::Close) => sys_close(arg0),
         Some(abi::Syscall::Stat) => sys_stat(arg0, arg1),
         Some(abi::Syscall::Lseek) => sys_lseek(arg0, arg1, arg2),
+        Some(abi::Syscall::Mmap) => sys_mmap(arg0, arg1, arg2, frame.r10, frame.r8, frame.r9),
+        Some(abi::Syscall::Mprotect) => sys_mprotect(arg0, arg1, arg2),
+        Some(abi::Syscall::Munmap) => sys_munmap(arg0, arg1),
         Some(abi::Syscall::Brk) => sys_brk(arg0),
         Some(abi::Syscall::RtSigaction) => sys_sigaction(frame, arg0, arg1, arg2),
         Some(abi::Syscall::RtSigprocmask) => sys_sigprocmask(frame, arg0, arg1, arg2),
@@ -97,7 +102,7 @@ fn sys_read(fd: u64, buf: u64, len: u64) -> u64 {
             if len == 0 {
                 return 0;
             }
-            if !uaccess::stack_valid(buf as usize, 1) {
+            if !scheduler::current_user_writable(buf as usize, 1) {
                 return abi::errno(abi::EFAULT);
             }
             loop {
@@ -131,7 +136,7 @@ fn sys_read(fd: u64, buf: u64, len: u64) -> u64 {
             if len > MAX_IO {
                 return abi::errno(abi::EINVAL);
             }
-            if !uaccess::stack_valid(buf as usize, len) {
+            if !scheduler::current_user_writable(buf as usize, len) {
                 return abi::errno(abi::EFAULT);
             }
             let buffer = unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, len) };
@@ -156,7 +161,7 @@ fn sys_read(fd: u64, buf: u64, len: u64) -> u64 {
             if len > MAX_IO {
                 return abi::errno(abi::EINVAL);
             }
-            if !uaccess::range_valid(buf as usize, len) {
+            if !scheduler::current_user_writable(buf as usize, len) {
                 return abi::errno(abi::EFAULT);
             }
             let buffer = unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, len) };
@@ -199,7 +204,7 @@ fn sys_write(fd: u64, buf: u64, len: u64) -> u64 {
             if len > MAX_IO {
                 return abi::errno(abi::EINVAL);
             }
-            if !uaccess::range_valid(buf as usize, len) {
+            if !scheduler::current_user_readable(buf as usize, len) {
                 return abi::errno(abi::EFAULT);
             }
             let bytes = unsafe { core::slice::from_raw_parts(buf as *const u8, len) };
@@ -220,7 +225,7 @@ fn sys_write(fd: u64, buf: u64, len: u64) -> u64 {
             if len > MAX_IO {
                 return abi::errno(abi::EINVAL);
             }
-            if !uaccess::range_valid(buf as usize, len) {
+            if !scheduler::current_user_readable(buf as usize, len) {
                 return abi::errno(abi::EFAULT);
             }
             let bytes = unsafe { core::slice::from_raw_parts(buf as *const u8, len) };
@@ -256,7 +261,7 @@ fn sys_write(fd: u64, buf: u64, len: u64) -> u64 {
             if len > MAX_IO {
                 return abi::errno(abi::EINVAL);
             }
-            if !uaccess::range_valid(buf as usize, len) {
+            if !scheduler::current_user_readable(buf as usize, len) {
                 return abi::errno(abi::EFAULT);
             }
             let bytes = unsafe { core::slice::from_raw_parts(buf as *const u8, len) };
@@ -344,7 +349,7 @@ fn sys_stat(path: u64, buffer: u64) -> u64 {
         Ok(stat) => stat,
         Err(error) => return vfs_errno(error),
     };
-    if !uaccess::stack_valid(buffer as usize, size_of::<UserStat>()) {
+    if !scheduler::current_user_writable(buffer as usize, size_of::<UserStat>()) {
         return abi::errno(abi::EFAULT);
     }
     let kind = match stat.kind {
@@ -387,6 +392,51 @@ fn sys_brk(requested: u64) -> u64 {
     match scheduler::current_brk(requested as usize) {
         Ok(break_address) => break_address as u64,
         Err(error) => scheduler_errno(error),
+    }
+}
+
+/// `mmap(2)` for anonymous private mappings.
+///
+/// File-backed and shared mappings are rejected cleanly: `MAP_SHARED` is not
+/// implemented yet and anything without `MAP_ANONYMOUS` needs a file backend.
+fn sys_mmap(address: u64, length: u64, prot: u64, flags: u64, _fd: u64, _offset: u64) -> u64 {
+    if length == 0 || prot > u32::MAX as u64 || flags > u32::MAX as u64 {
+        return abi::errno(abi::EINVAL);
+    }
+    let prot = prot as u32;
+    let flags = flags as u32;
+    if !vma::valid_prot(prot) {
+        return abi::errno(abi::EINVAL);
+    }
+    if flags & !vma::MAP_SUPPORTED != 0 {
+        return abi::errno(abi::EINVAL);
+    }
+    if flags & vma::MAP_PRIVATE == 0 {
+        return abi::errno(abi::EINVAL);
+    }
+    if flags & vma::MAP_ANONYMOUS == 0 {
+        return abi::errno(abi::ENOSYS);
+    }
+    match scheduler::current_mmap(address as usize, length as usize, prot, flags) {
+        Ok(base) => base as u64,
+        Err(error) => map_errno(error),
+    }
+}
+
+fn sys_munmap(address: u64, length: u64) -> u64 {
+    match scheduler::current_munmap(address as usize, length as usize) {
+        Ok(()) => 0,
+        Err(error) => map_errno(error),
+    }
+}
+
+fn sys_mprotect(address: u64, length: u64, prot: u64) -> u64 {
+    if prot > u32::MAX as u64 {
+        return abi::errno(abi::EINVAL);
+    }
+    match scheduler::current_mprotect(address as usize, length as usize, prot as u32) {
+        Ok(()) => 0,
+        Err(error) => map_errno(error),
     }
 }
 
@@ -483,7 +533,7 @@ fn sys_sync() -> u64 {
 }
 
 fn sys_pipe(fds: u64) -> u64 {
-    if !uaccess::range_valid(fds as usize, size_of::<[i32; 2]>()) {
+    if !scheduler::current_user_writable(fds as usize, size_of::<[i32; 2]>()) {
         return abi::errno(abi::EFAULT);
     }
     let id = match scheduler::allocate_pipe() {
@@ -586,7 +636,7 @@ fn sys_waitpid(pid: u64, status: u64, options: u64) -> u64 {
         return abi::errno(abi::EINVAL);
     }
     let no_hang = options & abi::WNOHANG != 0;
-    if !uaccess::range_valid(status as usize, 4) {
+    if !scheduler::current_user_writable(status as usize, 4) {
         return abi::errno(abi::EFAULT);
     }
     let target = match pid as i32 {
@@ -687,10 +737,10 @@ fn sys_sigaction(frame: &SyscallFrame, sig: u64, act: u64, oldact: u64) -> u64 {
         return abi::errno(abi::EINVAL);
     }
     let action_size = size_of::<abi::KernelSigAction>();
-    if act != 0 && !uaccess::range_valid(act as usize, action_size) {
+    if act != 0 && !scheduler::current_user_readable(act as usize, action_size) {
         return abi::errno(abi::EFAULT);
     }
-    if oldact != 0 && !uaccess::range_valid(oldact as usize, action_size) {
+    if oldact != 0 && !scheduler::current_user_writable(oldact as usize, action_size) {
         return abi::errno(abi::EFAULT);
     }
 
@@ -721,10 +771,10 @@ fn sys_sigprocmask(frame: &SyscallFrame, how: u64, set: u64, oldset: u64) -> u64
     if how > scheduler::SIG_SETMASK {
         return abi::errno(abi::EINVAL);
     }
-    if set != 0 && !uaccess::range_valid(set as usize, abi::SIGSET_SIZE) {
+    if set != 0 && !scheduler::current_user_readable(set as usize, abi::SIGSET_SIZE) {
         return abi::errno(abi::EFAULT);
     }
-    if oldset != 0 && !uaccess::range_valid(oldset as usize, abi::SIGSET_SIZE) {
+    if oldset != 0 && !scheduler::current_user_writable(oldset as usize, abi::SIGSET_SIZE) {
         return abi::errno(abi::EFAULT);
     }
 
@@ -792,10 +842,10 @@ fn read_signal_frame(user_rsp: u64) -> Option<SignalFrame> {
     Some(frame)
 }
 
-/// Whether `rip` may be resumed: the program window or the trampoline page.
+/// Whether `rip` may be resumed: an executable VMA (program text, the
+/// trampoline page or an executable anonymous mapping).
 fn user_executable(address: u64) -> bool {
-    let address = address as usize;
-    uaccess::program_valid(address, 1) || uaccess::trampoline_valid(address, 1)
+    scheduler::current_user_executable(address as usize, 1)
 }
 
 fn user_path(pointer: u64) -> Result<String, u64> {
@@ -804,7 +854,7 @@ fn user_path(pointer: u64) -> Result<String, u64> {
         let address = (pointer as usize)
             .checked_add(offset)
             .ok_or_else(|| abi::errno(abi::EFAULT))?;
-        if !uaccess::range_valid(address, 1) {
+        if !scheduler::current_user_readable(address, 1) {
             return Err(abi::errno(abi::EFAULT));
         }
         let byte = unsafe { core::ptr::read_volatile(address as *const u8) };
@@ -828,7 +878,7 @@ fn user_strings(pointer: u64) -> Result<Vec<String>, u64> {
         let address = (pointer as usize)
             .checked_add(index * 8)
             .ok_or_else(|| abi::errno(abi::EFAULT))?;
-        if !uaccess::range_valid(address, 8) {
+        if !scheduler::current_user_readable(address, 8) {
             return Err(abi::errno(abi::EFAULT));
         }
         let string_pointer = unsafe { core::ptr::read_unaligned(address as *const u64) };
@@ -853,7 +903,7 @@ fn user_string(pointer: u64) -> Result<String, u64> {
         let address = (pointer as usize)
             .checked_add(offset)
             .ok_or_else(|| abi::errno(abi::EFAULT))?;
-        if !uaccess::range_valid(address, 1) {
+        if !scheduler::current_user_readable(address, 1) {
             return Err(abi::errno(abi::EFAULT));
         }
         let byte = unsafe { core::ptr::read_volatile(address as *const u8) };
@@ -904,6 +954,13 @@ fn fd_errno(error: FdError) -> u64 {
     match error {
         FdError::InvalidFd | FdError::NoProcess => abi::errno(abi::EBADF),
         FdError::NoFreeFd => abi::errno(abi::EMFILE),
+    }
+}
+
+fn map_errno(error: MapError) -> u64 {
+    match error {
+        MapError::Invalid | MapError::Protected => abi::errno(abi::EINVAL),
+        MapError::NoMemory => abi::errno(abi::ENOMEM),
     }
 }
 
