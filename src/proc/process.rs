@@ -8,6 +8,8 @@ use super::wait::WaitTarget;
 use crate::arch::x86_64::syscall::SyscallFrame;
 use crate::fs::fd::FdTable;
 use crate::mm::address_space::AddressSpace;
+use crate::mm::paging;
+use crate::mm::vma::{self, VmMap};
 use alloc::vec::Vec;
 
 pub type TaskEntry = extern "C" fn() -> !;
@@ -172,6 +174,12 @@ pub struct Process {
     pub kernel_stack_top: u64,
     pub context: Context,
     pub address_space: AddressSpace,
+    /// User mappings tracked alongside the page tables.
+    pub vma: VmMap,
+    /// First byte of the `brk` heap; zero for a kernel thread.
+    pub heap_start: usize,
+    /// Current `brk` value, byte exact as requested by user space.
+    pub heap_break: usize,
     pub fds: FdTable,
     pub signals: SignalState,
     pub parent: Option<Pid>,
@@ -201,6 +209,9 @@ impl Process {
             kernel_stack_top,
             context,
             address_space,
+            vma: VmMap::new(),
+            heap_start: 0,
+            heap_break: 0,
             fds: FdTable::new(),
             signals: SignalState::new(),
             parent: None,
@@ -213,6 +224,9 @@ impl Process {
         pid: Pid,
         parent: Pid,
         address_space: AddressSpace,
+        vma: VmMap,
+        heap_start: usize,
+        heap_break: usize,
         fds: FdTable,
         signals: SignalState,
         frame: &SyscallFrame,
@@ -226,11 +240,78 @@ impl Process {
             kernel_stack_top,
             context,
             address_space,
+            vma,
+            heap_start,
+            heap_break,
             fds,
             signals,
             parent: Some(parent),
             waiting_for: None,
             exit_status: None,
         })
+    }
+
+    /// Moves the program break, returning the value in force afterwards.
+    ///
+    /// This follows Linux: `brk(0)`, a request below [`Self::heap_start`], or a
+    /// request that would collide with another mapping is not an error, it
+    /// simply returns the current break unchanged. Growth maps fresh
+    /// zero-filled pages; shrinking unmaps the pages the break no longer
+    /// covers before the map is updated.
+    pub fn brk(&mut self, requested: usize) -> usize {
+        let current = self.heap_break;
+        if self.heap_start == 0
+            || requested == 0
+            || requested < self.heap_start
+            || requested == current
+        {
+            return current;
+        }
+        let plan = match self
+            .vma
+            .plan_heap_resize(self.heap_start, current, requested)
+        {
+            Ok(plan) => plan,
+            Err(_) => return current,
+        };
+        if let Some((start, end)) = plan.grow() {
+            if !self.map_heap_pages(start, end) {
+                return current;
+            }
+        } else if let Some((start, end)) = plan.shrink() {
+            self.unmap_heap_pages(start, end);
+        }
+        if self.vma.commit_heap_resize(&plan).is_err() {
+            // A plan produced by the map itself cannot normally fail here. If
+            // it does, undo the page tables so the break keeps describing
+            // exactly what is mapped.
+            if let Some((start, end)) = plan.grow() {
+                self.unmap_heap_pages(start, end);
+            }
+            return current;
+        }
+        self.heap_break = requested;
+        requested
+    }
+
+    fn map_heap_pages(&mut self, start: usize, end: usize) -> bool {
+        let flags = paging::WRITABLE | paging::NO_EXECUTE;
+        let mut page = start;
+        while page < end {
+            if self.address_space.map_zeroed_user(page, flags).is_err() {
+                self.unmap_heap_pages(start, page);
+                return false;
+            }
+            page += vma::PAGE_SIZE;
+        }
+        true
+    }
+
+    fn unmap_heap_pages(&mut self, start: usize, end: usize) {
+        let mut page = start;
+        while page < end {
+            let _ = self.address_space.unmap_user(page);
+            page += vma::PAGE_SIZE;
+        }
     }
 }

@@ -6,6 +6,7 @@ pub const SYS_OPEN: u64 = 2;
 pub const SYS_CLOSE: u64 = 3;
 pub const SYS_STAT: u64 = 4;
 pub const SYS_LSEEK: u64 = 8;
+pub const SYS_BRK: u64 = 12;
 pub const SYS_RT_SIGACTION: u64 = 13;
 pub const SYS_RT_SIGPROCMASK: u64 = 14;
 pub const SYS_RT_SIGRETURN: u64 = 15;
@@ -102,6 +103,7 @@ pub enum Syscall {
     Close,
     Stat,
     Lseek,
+    Brk,
     RtSigaction,
     RtSigprocmask,
     RtSigreturn,
@@ -129,6 +131,7 @@ pub fn classify(number: u64) -> Option<Syscall> {
         SYS_CLOSE => Some(Syscall::Close),
         SYS_STAT => Some(Syscall::Stat),
         SYS_LSEEK => Some(Syscall::Lseek),
+        SYS_BRK => Some(Syscall::Brk),
         SYS_RT_SIGACTION => Some(Syscall::RtSigaction),
         SYS_RT_SIGPROCMASK => Some(Syscall::RtSigprocmask),
         SYS_RT_SIGRETURN => Some(Syscall::RtSigreturn),

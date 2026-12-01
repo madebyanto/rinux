@@ -5,6 +5,7 @@ pub mod heap;
 pub mod paging;
 pub mod pte;
 pub mod uaccess;
+pub mod vma;
 
 use crate::arch::x86_64::cpu;
 use crate::arch::x86_64::multiboot2::BootInfo;

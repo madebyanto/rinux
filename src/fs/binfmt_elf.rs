@@ -13,6 +13,7 @@ use crate::mm::uaccess::{
     PROGRAM_BASE, PROGRAM_SIZE, STACK_BASE, STACK_PAGES, STACK_SIZE, STACK_TOP, TRAMPOLINE_BASE,
     TRAMPOLINE_SIZE,
 };
+use crate::mm::vma::{VmMap, MAP_PRIVATE, PROT_EXEC, PROT_READ, PROT_WRITE};
 use crate::proc::signal::TRAMPOLINE_CODE;
 use crate::syscall::abi;
 use alloc::vec::Vec;
@@ -87,6 +88,12 @@ pub struct ExecImage {
     pub entry: u64,
     pub stack_top: u64,
     pub address_space: AddressSpace,
+    /// User mappings that describe `address_space`.
+    pub vma: VmMap,
+    /// First byte of the `brk` heap, just above the program window.
+    pub heap_start: usize,
+    /// Initial program break: the heap starts empty.
+    pub heap_break: usize,
 }
 
 /// An executable file read into memory, ready for ELF validation.
@@ -168,6 +175,7 @@ pub fn build_image(
 ) -> Result<ExecImage, LoadError> {
     let data = file.bytes();
     let mut address_space = AddressSpace::new().map_err(|_| LoadError::OutOfMemory)?;
+    let mut vma = VmMap::new();
 
     for segment in image.segments() {
         if segment.memsz == 0 {
@@ -180,6 +188,13 @@ pub fn build_image(
         let page_start = segment.vaddr & !0xFFF;
         let page_end = align_up(memory_end).ok_or(LoadError::Elf(ElfError::AddressOverflow))?;
         let protection = elf::protection(segment.flags);
+        let mut prot = PROT_READ;
+        if protection.writable {
+            prot |= PROT_WRITE;
+        }
+        if protection.executable {
+            prot |= PROT_EXEC;
+        }
         let mut flags = crate::mm::paging::USER;
         if protection.writable {
             flags |= crate::mm::paging::WRITABLE;
@@ -214,9 +229,20 @@ pub fn build_image(
             }
             page += PAGE_SIZE as u64;
         }
+        vma
+            .insert_range(page_start as usize, page_end as usize, prot, MAP_PRIVATE)
+            .map_err(|_| LoadError::MapFailed)?;
     }
 
     map_trampoline(&mut address_space)?;
+    vma
+        .insert_range(
+            TRAMPOLINE_BASE,
+            TRAMPOLINE_BASE + TRAMPOLINE_SIZE,
+            PROT_READ | PROT_EXEC,
+            MAP_PRIVATE,
+        )
+        .map_err(|_| LoadError::MapFailed)?;
 
     let mut stack_frames = Vec::new();
     stack_frames
@@ -241,6 +267,17 @@ pub fn build_image(
         }
         stack_frames.push(phys);
     }
+    vma
+        .insert_range(
+            STACK_BASE,
+            STACK_TOP,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE,
+        )
+        .map_err(|_| LoadError::MapFailed)?;
+    // The heap starts at the top of the fixed program window, so it can never
+    // sit inside a `PT_LOAD` segment and grows towards the trampoline page.
+    let heap_start = PROGRAM_BASE + PROGRAM_SIZE;
 
     let mut stack = Vec::new();
     stack
@@ -262,6 +299,9 @@ pub fn build_image(
         entry: image.entry,
         stack_top: stack_pointer,
         address_space,
+        vma,
+        heap_start,
+        heap_break: heap_start,
     })
 }
 

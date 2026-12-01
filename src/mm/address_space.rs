@@ -2,7 +2,7 @@ use super::frame::{FrameError, FRAME_SIZE};
 use super::pte::{frame_address, make_writable, validate_cow_leaf, with_frame, CowLeafError};
 use super::{allocate_frame, frame_refcount, paging, release_frame};
 use crate::arch::x86_64::cpu;
-use core::ptr::copy_nonoverlapping;
+use core::ptr::{copy_nonoverlapping, write_bytes};
 
 const PML4_SHIFT: usize = 39;
 
@@ -85,6 +85,34 @@ impl AddressSpace {
         }
         paging::map_in(self.root, virt, phys, flags | paging::USER)
             .map_err(|_| AddressSpaceError::MapFailed)
+    }
+
+    /// Maps a fresh zero-filled page at `virt`.
+    ///
+    /// Used for anonymous memory (`brk` today, `mmap` next). The frame is
+    /// released again when the mapping itself fails, so a partial map never
+    /// leaks.
+    pub fn map_zeroed_user(&mut self, virt: usize, flags: u64) -> Result<(), AddressSpaceError> {
+        let phys = allocate_frame().ok_or(AddressSpaceError::OutOfMemory)?;
+        unsafe { write_bytes(phys as *mut u8, 0, FRAME_SIZE) };
+        if let Err(error) = self.map_user(virt, phys, flags) {
+            let _ = release_frame(phys);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Removes a user page and drops this address space's frame reference.
+    ///
+    /// A shared copy-on-write frame survives through the other references;
+    /// only the last one is returned to the allocator.
+    pub fn unmap_user(&mut self, virt: usize) -> Result<(), AddressSpaceError> {
+        if virt >> PML4_SHIFT != paging::USER_PML4_INDEX {
+            return Err(AddressSpaceError::UserRange);
+        }
+        let phys = paging::unmap_in(self.root, virt).map_err(|_| AddressSpaceError::MapFailed)?;
+        release_frame(phys).map_err(|_| AddressSpaceError::MapFailed)?;
+        Ok(())
     }
 }
 

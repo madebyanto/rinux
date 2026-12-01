@@ -16,6 +16,7 @@ use crate::arch::x86_64::syscall::SyscallFrame;
 use crate::fs::fd::{FdEntry, FdError, FdTable};
 use crate::fs::pipe::PipeDirection;
 use crate::mm::address_space::AddressSpace;
+use crate::mm::vma::VmMap;
 use crate::mm::{paging, uaccess};
 use crate::sync::SpinLock;
 use alloc::sync::Arc;
@@ -437,7 +438,7 @@ pub fn fork_current(frame: &SyscallFrame) -> Result<Pid, ForkError> {
         let mut guard = SCHEDULER.lock();
         let scheduler = guard.as_mut().ok_or(ForkError::NoCurrent)?;
         let parent_pid = scheduler.current.ok_or(ForkError::NoCurrent)?;
-        let (address_space, fds, signals) = {
+        let (address_space, vma, heap_start, heap_break, fds, signals) = {
             let parent = scheduler
                 .process_mut(parent_pid)
                 .ok_or(ForkError::NoCurrent)?;
@@ -447,6 +448,9 @@ pub fn fork_current(frame: &SyscallFrame) -> Result<Pid, ForkError> {
                 .map_err(|_| ForkError::OutOfMemory)?;
             (
                 address_space,
+                parent.vma.clone(),
+                parent.heap_start,
+                parent.heap_break,
                 parent.fds.clone(),
                 SignalState::forked(&parent.signals),
             )
@@ -462,8 +466,18 @@ pub fn fork_current(frame: &SyscallFrame) -> Result<Pid, ForkError> {
                 return Err(ForkError::PidExhausted);
             }
         };
-        let process = Process::new_fork(pid, parent_pid, address_space, fds, signals, frame)
-            .map_err(|_| ForkError::OutOfMemory)?;
+        let process = Process::new_fork(
+            pid,
+            parent_pid,
+            address_space,
+            vma,
+            heap_start,
+            heap_break,
+            fds,
+            signals,
+            frame,
+        )
+        .map_err(|_| ForkError::OutOfMemory)?;
         scheduler.processes[slot] = Some(process);
         if scheduler.ready.push(pid).is_err() {
             // The child inherited pipe endpoints; detach and drop it outside
@@ -953,6 +967,25 @@ pub fn current_pid() -> Option<Pid> {
     })
 }
 
+/// Moves the running process's program break.
+///
+/// Returns the break in force after the call: the requested value on success,
+/// or the unchanged old break when the request is rejected. Errors only mean
+/// that there is no current process to ask.
+pub fn current_brk(requested: usize) -> Result<usize, SchedulerError> {
+    cpu::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let scheduler = guard.as_mut().ok_or(SchedulerError::NotInitialized)?;
+        let pid = scheduler
+            .current
+            .ok_or(SchedulerError::NoCurrentProcess)?;
+        let process = scheduler
+            .process_mut(pid)
+            .ok_or(SchedulerError::NoCurrentProcess)?;
+        Ok(process.brk(requested))
+    })
+}
+
 /// Installs fd 0/1/2 for the running process.
 pub fn init_current_stdio() -> Result<(), SchedulerError> {
     cpu::without_interrupts(|| {
@@ -1071,7 +1104,17 @@ pub fn current_set_fd_offset(fd: u32, offset: u64) -> Result<(), FdError> {
     })
 }
 
-pub fn replace_address_space(new: AddressSpace) -> Result<AddressSpace, SchedulerError> {
+/// Installs a freshly loaded executable's memory image on the running process.
+///
+/// `execve` replaces the address space *and* forgets the old `brk` heap, so
+/// the VMA map and heap bounds have to travel with the new page tables. The
+/// old address space is returned for the caller to drop outside the lock.
+pub fn replace_image(
+    new: AddressSpace,
+    vma: VmMap,
+    heap_start: usize,
+    heap_break: usize,
+) -> Result<AddressSpace, SchedulerError> {
     cpu::without_interrupts(|| {
         let mut guard = SCHEDULER.lock();
         let scheduler = guard.as_mut().ok_or(SchedulerError::NotInitialized)?;
@@ -1079,6 +1122,9 @@ pub fn replace_address_space(new: AddressSpace) -> Result<AddressSpace, Schedule
         let process = scheduler
             .process_mut(pid)
             .ok_or(SchedulerError::NoCurrentProcess)?;
+        process.vma = vma;
+        process.heap_start = heap_start;
+        process.heap_break = heap_break;
         Ok(core::mem::replace(&mut process.address_space, new))
     })
 }

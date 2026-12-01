@@ -4,10 +4,10 @@ use hosttest::syscall_abi::{
     classify, errno, validate_open_flags, KernelSigAction, OpenAccess, Syscall, E2BIG, EBADF,
     EBUSY, ECHILD, EEXIST, EFAULT, EINTR, EINVAL, ENOMEM, ENOSYS, ENOENT, ENOTEMPTY, EOPNOTSUPP,
     EPERM, EROFS, ESRCH, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DSYNC, O_EXCL, O_NONBLOCK,
-    O_RDONLY, O_RDWR, O_SYNC, O_TRUNC, O_WRONLY, SIGSET_SIZE, SYS_CLOSE, SYS_EXECVE, SYS_EXIT,
-    SYS_FORK, SYS_FTRUNCATE, SYS_GETPID, SYS_KILL, SYS_LSEEK, SYS_MKDIR, SYS_OPEN, SYS_READ,
-    SYS_RENAME, SYS_RMDIR, SYS_RT_SIGACTION, SYS_RT_SIGPROCMASK, SYS_RT_SIGRETURN, SYS_STAT,
-    SYS_SYNC, SYS_TRUNCATE, SYS_UNLINK, SYS_WAITPID, SYS_WRITE,
+    O_RDONLY, O_RDWR, O_SYNC, O_TRUNC, O_WRONLY, SIGSET_SIZE, SYS_BRK, SYS_CLOSE, SYS_EXECVE,
+    SYS_EXIT, SYS_FORK, SYS_FTRUNCATE, SYS_GETPID, SYS_KILL, SYS_LSEEK, SYS_MKDIR, SYS_OPEN,
+    SYS_READ, SYS_RENAME, SYS_RMDIR, SYS_RT_SIGACTION, SYS_RT_SIGPROCMASK, SYS_RT_SIGRETURN,
+    SYS_STAT, SYS_SYNC, SYS_TRUNCATE, SYS_UNLINK, SYS_WAITPID, SYS_WRITE,
 };
 
 #[test]
@@ -18,6 +18,7 @@ fn classifies_linux_syscall_numbers() {
     assert_eq!(classify(SYS_CLOSE), Some(Syscall::Close));
     assert_eq!(classify(SYS_STAT), Some(Syscall::Stat));
     assert_eq!(classify(SYS_LSEEK), Some(Syscall::Lseek));
+    assert_eq!(classify(SYS_BRK), Some(Syscall::Brk));
     assert_eq!(classify(SYS_RT_SIGACTION), Some(Syscall::RtSigaction));
     assert_eq!(classify(SYS_RT_SIGPROCMASK), Some(Syscall::RtSigprocmask));
     assert_eq!(classify(SYS_RT_SIGRETURN), Some(Syscall::RtSigreturn));
@@ -58,6 +59,11 @@ fn validates_open_flags_and_access_modes() {
     assert!(!OpenAccess::ReadOnly.writable());
     assert!(OpenAccess::WriteOnly.writable());
     assert!(OpenAccess::ReadWrite.readable() && OpenAccess::ReadWrite.writable());
+}
+
+#[test]
+fn brk_uses_the_linux_number() {
+    assert_eq!(SYS_BRK, 12);
 }
 
 #[test]

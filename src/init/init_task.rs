@@ -79,9 +79,12 @@ fn commit(image: ExecImage) -> ! {
         entry,
         stack_top,
         address_space,
+        vma,
+        heap_start,
+        heap_break,
     } = image;
     let new_root = address_space.root();
-    let old = match scheduler::replace_address_space(address_space) {
+    let old = match scheduler::replace_image(address_space, vma, heap_start, heap_break) {
         Ok(old) => old,
         Err(error) => panic!("kernel_execve: cannot replace address space: {:?}", error),
     };

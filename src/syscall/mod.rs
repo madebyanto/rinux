@@ -65,6 +65,7 @@ fn dispatch(frame: &mut SyscallFrame) -> u64 {
         Some(abi::Syscall::Close) => sys_close(arg0),
         Some(abi::Syscall::Stat) => sys_stat(arg0, arg1),
         Some(abi::Syscall::Lseek) => sys_lseek(arg0, arg1, arg2),
+        Some(abi::Syscall::Brk) => sys_brk(arg0),
         Some(abi::Syscall::RtSigaction) => sys_sigaction(frame, arg0, arg1, arg2),
         Some(abi::Syscall::RtSigprocmask) => sys_sigprocmask(frame, arg0, arg1, arg2),
         Some(abi::Syscall::RtSigreturn) => sys_sigreturn(frame),
@@ -378,6 +379,17 @@ fn sys_lseek(fd: u64, offset: u64, whence: u64) -> u64 {
     }
 }
 
+/// `brk(2)`: the only Phase A call is the classic program break.
+///
+/// Linux reports the resulting break in `rax` even when the request is
+/// refused, so the only error here is the absence of a current process.
+fn sys_brk(requested: u64) -> u64 {
+    match scheduler::current_brk(requested as usize) {
+        Ok(break_address) => break_address as u64,
+        Err(error) => scheduler_errno(error),
+    }
+}
+
 fn sys_truncate(path: u64, length: u64) -> u64 {
     if (length as i64) < 0 {
         return abi::errno(abi::EINVAL);
@@ -525,10 +537,16 @@ fn sys_execve(frame: &mut SyscallFrame, path: u64, argv: u64, envp: u64) -> u64 
         Ok(image) => image,
         Err(error) => return load_errno(error),
     };
-    let new_root = image.address_space.root();
-    let entry = image.entry;
-    let stack = image.stack_top;
-    let old = match scheduler::replace_address_space(image.address_space) {
+    let binfmt_elf::ExecImage {
+        entry,
+        stack_top,
+        address_space,
+        vma,
+        heap_start,
+        heap_break,
+    } = image;
+    let new_root = address_space.root();
+    let old = match scheduler::replace_image(address_space, vma, heap_start, heap_break) {
         Ok(old) => old,
         Err(_) => return abi::errno(abi::EIO),
     };
@@ -553,7 +571,7 @@ fn sys_execve(frame: &mut SyscallFrame, path: u64, argv: u64, envp: u64) -> u64 
     frame.rbx = 0;
     frame.rax = 0;
     frame.user_rip = entry;
-    frame.user_rsp = stack;
+    frame.user_rsp = stack_top;
     frame.user_rflags = 0x202;
     crate::kprintln!(
         "execve: pid {} {}",

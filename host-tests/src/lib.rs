@@ -49,6 +49,8 @@ pub mod reap;
 pub mod signal;
 #[path = "../../src/mm/uaccess.rs"]
 pub mod uaccess;
+#[path = "../../src/mm/vma.rs"]
+pub mod vma;
 #[path = "../../src/syscall/abi.rs"]
 pub mod syscall_abi;
 #[path = "../../src/arch/x86_64/descriptor.rs"]
