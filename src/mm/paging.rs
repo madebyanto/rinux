@@ -1,5 +1,5 @@
 use super::frame::{FrameError, FRAME_SIZE};
-use super::{allocate_frame, release_frame, retain_frame};
+use super::{allocate_frame, frame_refcount, release_frame, retain_frame};
 use crate::arch::x86_64::cpu;
 use core::ptr::{read_volatile, write_bytes, write_volatile};
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -82,7 +82,10 @@ pub fn unmap(virt: usize) -> Result<usize, MapError> {
 /// Rewrites the protection bits of a present leaf page.
 ///
 /// A copy-on-write leaf stays read-only even when `writable` is requested, so
-/// the write fault path still gets a chance to make a private copy. Returns
+/// the write fault path still gets a chance to make a private copy. A
+/// read-only leaf whose frame is still shared (a page forked before it was
+/// made read-only) is likewise promoted to copy-on-write rather than writable,
+/// so re-protecting it cannot expose the shared frame to writes. Returns
 /// `false` when no present page covers `virt`.
 pub(super) fn protect_leaf(
     root: usize,
@@ -98,7 +101,14 @@ pub(super) fn protect_leaf(
         return false;
     }
     let mut updated = if writable && !is_cow(entry) {
-        entry | WRITABLE
+        let shared = frame_refcount(frame_address(entry))
+            .map(|count| count > 1)
+            .unwrap_or(true);
+        if shared {
+            make_cow(entry)
+        } else {
+            entry | WRITABLE
+        }
     } else {
         entry & !WRITABLE
     };

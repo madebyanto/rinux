@@ -1478,6 +1478,13 @@ fn exit_current_status(status: ExitStatus) -> ! {
                             &mut process.fds,
                             FdTable::empty(),
                         ));
+                        // A zombie only needs its kernel stack, PID and exit
+                        // status until the parent reaps it. Returning the user
+                        // frames now keeps a long-lived unreaped child from
+                        // pinning its whole address space; shared COW pages
+                        // keep the references held by other processes.
+                        process.address_space.release_user_mappings();
+                        process.vma = VmMap::new();
                         process.parent
                     }
                     None => None,

@@ -118,22 +118,40 @@ impl AddressSpace {
     /// Rewrites the write/execute bits of a present user leaf.
     ///
     /// A copy-on-write leaf stays read-only even when `writable` is requested,
-    /// so the next write still enters the COW path. Returns `false` when the
-    /// page is not present (a lazy mapping that has not been faulted in yet).
+    /// so the next write still enters the COW path. A read-only leaf whose
+    /// frame is shared with another address space is promoted to copy-on-write
+    /// instead of writable: `mprotect(PROT_WRITE)` on a page inherited from
+    /// `fork` must not hand two processes the same writable frame. Returns
+    /// `false` when the page is not present (a lazy mapping that has not been
+    /// faulted in yet).
     pub fn protect_user(&mut self, virt: usize, writable: bool, executable: bool) -> bool {
         if virt >> PML4_SHIFT != paging::USER_PML4_INDEX {
             return false;
         }
         paging::protect_leaf(self.root, virt, writable, executable)
     }
-}
 
-impl Drop for AddressSpace {
-    fn drop(&mut self) {
+    /// Releases every user mapping while keeping the P4 root alive.
+    ///
+    /// Used when a process exits: its kernel stack, PID and zombie status must
+    /// survive until `waitpid`, but the user frames can return to the allocator
+    /// immediately instead of being pinned until the parent reaps the zombie.
+    /// Shared copy-on-write frames only lose this address space's reference.
+    ///
+    /// `free_user_subtree` overwrites table entries the CPU may still walk, so
+    /// an active root is replaced by the kernel root first; switching CR3 also
+    /// discards the stale TLB entries for the released range.
+    pub fn release_user_mappings(&mut self) {
         if paging::active_root() == self.root {
             cpu::write_cr3(paging::kernel_root());
         }
         paging::free_user_subtree(self.root);
+    }
+}
+
+impl Drop for AddressSpace {
+    fn drop(&mut self) {
+        self.release_user_mappings();
         let _ = release_frame(self.root);
     }
 }

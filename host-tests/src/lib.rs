@@ -9,6 +9,7 @@ pub mod arch {
             use core::sync::atomic::{AtomicUsize, Ordering};
 
             static ACTIVE_ROOT: AtomicUsize = AtomicUsize::new(0);
+            static INVLPG_COUNT: AtomicUsize = AtomicUsize::new(0);
 
             pub fn read_cr3() -> u64 {
                 ACTIVE_ROOT.load(Ordering::SeqCst) as u64
@@ -18,7 +19,20 @@ pub mod arch {
                 ACTIVE_ROOT.store(value, Ordering::SeqCst);
             }
 
-            pub fn invlpg(_address: usize) {}
+            /// Counts requested TLB invalidations. The host has no real TLB,
+            /// so integration tests can still assert that an active mapping
+            /// change flushed the page the CPU would have cached.
+            pub fn invlpg(_address: usize) {
+                INVLPG_COUNT.fetch_add(1, Ordering::SeqCst);
+            }
+
+            pub fn invlpg_count() -> usize {
+                INVLPG_COUNT.load(Ordering::SeqCst)
+            }
+
+            pub fn reset_invlpg_count() {
+                INVLPG_COUNT.store(0, Ordering::SeqCst);
+            }
         }
     }
 }
