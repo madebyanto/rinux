@@ -49,6 +49,14 @@ Do not run `cargo test` inside the repo (even from `host-tests/`): Cargo merges 
 - Forked children start *directly* in `fork_child_start`, not in `task_start`: `task_start` executes `sti` and `call`, and an IRQ taken there pushes a ~176-byte trap frame from the stack top onto the copied `SyscallFrame` at `top - FORK_FRAME_OFFSET` (`src/proc/context.rs`), corrupting the `sysretq` target. `context_switch` must also keep `TSS.rsp0` in sync (`gdt::set_rsp0`) on every switch.
 - ext2 is mounted read-write from the external `ROOTFS` image; the kernel expects an MBR with an ext2 partition and mounts it via `fs::mount`. See [ext2 read-write](#ext2-read-write) for the on-disk ordering and flush policy.
 
+### file descriptors
+
+- `src/fs/fd.rs` separates the descriptor slot from the shared open file description. `FdEntry::File` holds an `Arc<FileDescription>`; `FileDescription` owns the inode and a `SpinLock<FileState>` with the shared `offset` and status flags (`O_APPEND`, `O_NONBLOCK`). `FdTable` keeps `FD_CLOEXEC` per slot, so `dup`/`dup2`/`dup3`/`fcntl` and `fork` share one position while close-on-exec stays independent.
+- `open` strips `O_CLOEXEC` before building the description; `fcntl(F_GETFL/F_SETFL)` operate on the description and preserve the access mode and creation flags. Read, write and `lseek` hold the description lock across the I/O and the position update, so descriptors of one description cannot interleave offsets.
+- `dup`/`fcntl(F_DUPFD*)` allocate the lowest free slot; `dup2` replaces `newfd` (equal descriptors are a validated no-op that preserves `FD_CLOEXEC`); `dup3` rejects equal descriptors and any flag other than `O_CLOEXEC`. Each new file descriptor raises the inode open count with `fs::retain_node`, and a replaced descriptor returns its entry so the caller can drop pipe endpoints and call `fs::close_node` outside `SCHEDULER`.
+- `execve` closes `FD_CLOEXEC` descriptors only after the new image is committed; `scheduler::take_cloexec_fds` detaches them under the scheduler lock, and the syscall drops the entries and releases VFS open counts afterwards.
+- Lock order for descriptor I/O is `FileDescription` → `VFS` → `ATA`. Never take `SCHEDULER` while holding a description lock, and never run a pipe-endpoint destructor under `SCHEDULER`.
+
 ### ext2 read-write
 
 - Layout: `src/fs/ext2/mod.rs` (mount, allocation, file and namespace operations), `bitmap.rs` (block/inode bitmaps), `layout.rs` (group/block/inode geometry), `structs.rs` (superblock, group descriptor and inode parsing), `dir.rs` (directory-entry parse/insert/remove/rename), `inode.rs` (block-pointer encode/decode). Host tests include the same sources through `host-tests/src/fs.rs`; hardware-only code stays behind `#[cfg(target_os = "none")]`.

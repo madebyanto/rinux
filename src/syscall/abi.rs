@@ -14,12 +14,15 @@ pub const SYS_RT_SIGACTION: u64 = 13;
 pub const SYS_RT_SIGPROCMASK: u64 = 14;
 pub const SYS_RT_SIGRETURN: u64 = 15;
 pub const SYS_PIPE: u64 = 22;
+pub const SYS_DUP: u64 = 32;
+pub const SYS_DUP2: u64 = 33;
 pub const SYS_FORK: u64 = 57;
 pub const SYS_EXECVE: u64 = 59;
 pub const SYS_GETPID: u64 = 39;
 pub const SYS_EXIT: u64 = 60;
 pub const SYS_WAITPID: u64 = 61;
 pub const SYS_KILL: u64 = 62;
+pub const SYS_FCNTL: u64 = 72;
 pub const SYS_TRUNCATE: u64 = 76;
 pub const SYS_FTRUNCATE: u64 = 77;
 pub const SYS_RENAME: u64 = 82;
@@ -27,6 +30,7 @@ pub const SYS_MKDIR: u64 = 83;
 pub const SYS_RMDIR: u64 = 84;
 pub const SYS_UNLINK: u64 = 87;
 pub const SYS_SYNC: u64 = 162;
+pub const SYS_DUP3: u64 = 292;
 
 pub const EPERM: i64 = 1;
 pub const ENOENT: i64 = 2;
@@ -59,10 +63,20 @@ pub const EOPNOTSUPP: i64 = 95;
 
 /// `open` flags live in the VFS layer so filesystem code can use them too.
 #[allow(unused_imports)]
+pub use crate::fs::fd::FD_CLOEXEC;
+#[allow(unused_imports)]
 pub use crate::fs::vfs::{
     O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DSYNC, O_EXCL, O_NONBLOCK, O_RDONLY, O_RDWR,
     O_SUPPORTED, O_SYNC, O_TRUNC, O_WRONLY,
 };
+
+/// `fcntl` commands supported by the descriptor layer.
+pub const F_DUPFD: u64 = 0;
+pub const F_GETFD: u64 = 1;
+pub const F_SETFD: u64 = 2;
+pub const F_GETFL: u64 = 3;
+pub const F_SETFL: u64 = 4;
+pub const F_DUPFD_CLOEXEC: u64 = 1030;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenAccess {
@@ -114,6 +128,10 @@ pub enum Syscall {
     RtSigprocmask,
     RtSigreturn,
     Pipe,
+    Dup,
+    Dup2,
+    Dup3,
+    Fcntl,
     GetPid,
     Fork,
     Execve,
@@ -145,6 +163,10 @@ pub fn classify(number: u64) -> Option<Syscall> {
         SYS_RT_SIGPROCMASK => Some(Syscall::RtSigprocmask),
         SYS_RT_SIGRETURN => Some(Syscall::RtSigreturn),
         SYS_PIPE => Some(Syscall::Pipe),
+        SYS_DUP => Some(Syscall::Dup),
+        SYS_DUP2 => Some(Syscall::Dup2),
+        SYS_DUP3 => Some(Syscall::Dup3),
+        SYS_FCNTL => Some(Syscall::Fcntl),
         SYS_GETPID => Some(Syscall::GetPid),
         SYS_FORK => Some(Syscall::Fork),
         SYS_EXECVE => Some(Syscall::Execve),

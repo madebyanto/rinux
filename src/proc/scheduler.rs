@@ -15,7 +15,7 @@ use crate::arch::x86_64::cpu;
 use crate::arch::x86_64::frame::UserContext;
 use crate::arch::x86_64::gdt;
 use crate::arch::x86_64::syscall::SyscallFrame;
-use crate::fs::fd::{FdEntry, FdError, FdTable};
+use crate::fs::fd::{DupOutcome, FdEntry, FdError, FdFlags, FdTable, FileDescription};
 use crate::fs::pipe::PipeDirection;
 use crate::mm::address_space::AddressSpace;
 use crate::mm::vma::{self, FaultKind, VmAccess, VmMap};
@@ -1230,13 +1230,84 @@ pub fn current_install_pipe(
     result
 }
 
-pub fn current_set_fd_offset(fd: u32, offset: u64) -> Result<(), FdError> {
+/// Duplicates `oldfd` at the lowest free descriptor >= `min`.
+///
+/// The new descriptor references the same open file description, so the inode
+/// open count is raised after the scheduler lock is released; `retain_node`
+/// takes the VFS lock.
+pub fn current_dup_lowest(oldfd: u32, min: u32, flags: FdFlags) -> Result<DupOutcome, FdError> {
+    let outcome = cpu::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let scheduler = guard.as_mut().ok_or(FdError::NoProcess)?;
+        let pid = scheduler.current.ok_or(FdError::NoProcess)?;
+        let process = scheduler.process_mut(pid).ok_or(FdError::NoProcess)?;
+        process.fds.duplicate_lowest(oldfd, min, flags)
+    })?;
+    retain_dup_node(&outcome);
+    Ok(outcome)
+}
+
+/// Duplicates `oldfd` to exactly `newfd`, replacing an open `newfd`.
+pub fn current_dup_to(oldfd: u32, newfd: u32, flags: FdFlags) -> Result<DupOutcome, FdError> {
+    let outcome = cpu::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let scheduler = guard.as_mut().ok_or(FdError::NoProcess)?;
+        let pid = scheduler.current.ok_or(FdError::NoProcess)?;
+        let process = scheduler.process_mut(pid).ok_or(FdError::NoProcess)?;
+        process.fds.duplicate_to(oldfd, newfd, flags)
+    })?;
+    retain_dup_node(&outcome);
+    Ok(outcome)
+}
+
+fn retain_dup_node(outcome: &DupOutcome) {
+    if let Some(node) = outcome.node {
+        let _ = crate::fs::retain_node(node);
+    }
+}
+
+pub fn current_fd_flags(fd: u32) -> Result<FdFlags, FdError> {
+    cpu::without_interrupts(|| {
+        let guard = SCHEDULER.lock();
+        let scheduler = guard.as_ref().ok_or(FdError::NoProcess)?;
+        let pid = scheduler.current.ok_or(FdError::NoProcess)?;
+        let process = scheduler.process(pid).ok_or(FdError::NoProcess)?;
+        process.fds.fd_flags(fd)
+    })
+}
+
+pub fn current_set_fd_flags(fd: u32, flags: FdFlags) -> Result<(), FdError> {
     cpu::without_interrupts(|| {
         let mut guard = SCHEDULER.lock();
         let scheduler = guard.as_mut().ok_or(FdError::NoProcess)?;
         let pid = scheduler.current.ok_or(FdError::NoProcess)?;
         let process = scheduler.process_mut(pid).ok_or(FdError::NoProcess)?;
-        process.fds.set_offset(fd, offset)
+        process.fds.set_fd_flags(fd, flags)
+    })
+}
+
+/// The shared open file description behind `fd`, if it is a file.
+pub fn current_file_description(fd: u32) -> Result<Arc<FileDescription>, FdError> {
+    cpu::without_interrupts(|| {
+        let guard = SCHEDULER.lock();
+        let scheduler = guard.as_ref().ok_or(FdError::NoProcess)?;
+        let pid = scheduler.current.ok_or(FdError::NoProcess)?;
+        let process = scheduler.process(pid).ok_or(FdError::NoProcess)?;
+        process.fds.file_description(fd)
+    })
+}
+
+/// Detaches every `FD_CLOEXEC` descriptor for `execve`.
+///
+/// The entries are returned after the scheduler lock is released so that pipe
+/// endpoint destructors can re-enter the scheduler while they wake peers.
+pub fn take_cloexec_fds() -> Result<alloc::vec::Vec<FdEntry>, FdError> {
+    cpu::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let scheduler = guard.as_mut().ok_or(FdError::NoProcess)?;
+        let pid = scheduler.current.ok_or(FdError::NoProcess)?;
+        let process = scheduler.process_mut(pid).ok_or(FdError::NoProcess)?;
+        Ok(process.fds.take_cloexec())
     })
 }
 

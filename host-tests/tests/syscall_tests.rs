@@ -3,12 +3,13 @@ use core::mem::size_of;
 use hosttest::syscall_abi::{
     classify, errno, validate_open_flags, KernelSigAction, OpenAccess, Syscall, E2BIG, EBADF,
     EBUSY, ECHILD, EEXIST, EFAULT, EINTR, EINVAL, ENOMEM, ENOSYS, ENOENT, ENOTEMPTY, EOPNOTSUPP,
-    EPERM, EROFS, ESRCH, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DSYNC, O_EXCL, O_NONBLOCK,
-    O_RDONLY, O_RDWR, O_SYNC, O_TRUNC, O_WRONLY, SIGSET_SIZE, SYS_BRK, SYS_CLOSE, SYS_EXECVE,
-    SYS_EXIT, SYS_FORK, SYS_FTRUNCATE, SYS_GETPID, SYS_KILL, SYS_LSEEK, SYS_MKDIR, SYS_MMAP,
-    SYS_MPROTECT, SYS_MUNMAP, SYS_OPEN, SYS_READ, SYS_RENAME, SYS_RMDIR, SYS_RT_SIGACTION,
-    SYS_RT_SIGPROCMASK, SYS_RT_SIGRETURN, SYS_STAT, SYS_SYNC, SYS_TRUNCATE, SYS_UNLINK,
-    SYS_WAITPID, SYS_WRITE,
+    EPERM, EROFS, ESRCH, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL, FD_CLOEXEC,
+    O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DSYNC, O_EXCL, O_NONBLOCK, O_RDONLY, O_RDWR,
+    O_SYNC, O_TRUNC, O_WRONLY, SIGSET_SIZE, SYS_BRK, SYS_CLOSE, SYS_DUP, SYS_DUP2, SYS_DUP3,
+    SYS_EXECVE, SYS_EXIT, SYS_FCNTL, SYS_FORK, SYS_FTRUNCATE, SYS_GETPID, SYS_KILL, SYS_LSEEK,
+    SYS_MKDIR, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RENAME,
+    SYS_RMDIR, SYS_RT_SIGACTION, SYS_RT_SIGPROCMASK, SYS_RT_SIGRETURN, SYS_STAT, SYS_SYNC,
+    SYS_TRUNCATE, SYS_UNLINK, SYS_WAITPID, SYS_WRITE,
 };
 
 #[test]
@@ -26,6 +27,11 @@ fn classifies_linux_syscall_numbers() {
     assert_eq!(classify(SYS_RT_SIGACTION), Some(Syscall::RtSigaction));
     assert_eq!(classify(SYS_RT_SIGPROCMASK), Some(Syscall::RtSigprocmask));
     assert_eq!(classify(SYS_RT_SIGRETURN), Some(Syscall::RtSigreturn));
+    assert_eq!(classify(SYS_PIPE), Some(Syscall::Pipe));
+    assert_eq!(classify(SYS_DUP), Some(Syscall::Dup));
+    assert_eq!(classify(SYS_DUP2), Some(Syscall::Dup2));
+    assert_eq!(classify(SYS_DUP3), Some(Syscall::Dup3));
+    assert_eq!(classify(SYS_FCNTL), Some(Syscall::Fcntl));
     assert_eq!(classify(SYS_FORK), Some(Syscall::Fork));
     assert_eq!(classify(SYS_EXECVE), Some(Syscall::Execve));
     assert_eq!(classify(SYS_WAITPID), Some(Syscall::WaitPid));
@@ -63,6 +69,24 @@ fn validates_open_flags_and_access_modes() {
     assert!(!OpenAccess::ReadOnly.writable());
     assert!(OpenAccess::WriteOnly.writable());
     assert!(OpenAccess::ReadWrite.readable() && OpenAccess::ReadWrite.writable());
+}
+
+#[test]
+fn descriptor_syscalls_and_fcntl_commands_use_linux_values() {
+    assert_eq!(SYS_DUP, 32);
+    assert_eq!(SYS_DUP2, 33);
+    assert_eq!(SYS_FCNTL, 72);
+    assert_eq!(SYS_DUP3, 292);
+
+    assert_eq!(FD_CLOEXEC, 1);
+    assert_eq!(F_DUPFD, 0);
+    assert_eq!(F_GETFD, 1);
+    assert_eq!(F_SETFD, 2);
+    assert_eq!(F_GETFL, 3);
+    assert_eq!(F_SETFL, 4);
+    assert_eq!(F_DUPFD_CLOEXEC, 1030);
+    assert_eq!(O_CLOEXEC, 0o2000000);
+    assert_eq!(O_NONBLOCK, 0o4000);
 }
 
 #[test]

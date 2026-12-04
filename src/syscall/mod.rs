@@ -10,9 +10,9 @@ use crate::fs;
 use crate::fs::binfmt_elf;
 use crate::fs::binfmt_elf::LoadError;
 use crate::fs::elf;
-use crate::fs::fd::{FdEntry, FdError};
+use crate::fs::fd::{DupOutcome, FdEntry, FdError, FD_CLOEXEC, MAX_FDS};
 use crate::fs::pipe::{self, PipeDirection};
-use crate::fs::vfs::{FileType, VfsError};
+use crate::fs::vfs::{File, FileType, VfsError};
 use crate::mm::uaccess;
 use crate::mm::vma;
 use crate::proc::process::MapError;
@@ -75,6 +75,10 @@ fn dispatch(frame: &mut SyscallFrame) -> u64 {
         Some(abi::Syscall::RtSigprocmask) => sys_sigprocmask(frame, arg0, arg1, arg2),
         Some(abi::Syscall::RtSigreturn) => sys_sigreturn(frame),
         Some(abi::Syscall::Pipe) => sys_pipe(arg0),
+        Some(abi::Syscall::Dup) => sys_dup(arg0),
+        Some(abi::Syscall::Dup2) => sys_dup2(arg0, arg1),
+        Some(abi::Syscall::Dup3) => sys_dup3(arg0, arg1, arg2),
+        Some(abi::Syscall::Fcntl) => sys_fcntl(arg0, arg1, arg2),
         Some(abi::Syscall::GetPid) => sys_getpid(),
         Some(abi::Syscall::Fork) => sys_fork(frame),
         Some(abi::Syscall::Execve) => sys_execve(frame, arg0, arg1, arg2),
@@ -126,7 +130,10 @@ fn sys_read(fd: u64, buf: u64, len: u64) -> u64 {
         }
         FdEntry::Console => abi::errno(abi::EINVAL),
         FdEntry::File(file) => {
-            if file.flags & abi::O_ACCMODE == abi::O_WRONLY {
+            // Validate the descriptor and the user buffer before taking the
+            // description lock: `current_user_*` re-enters the scheduler, and
+            // a description lock must never be held across that.
+            if file.flags() & abi::O_ACCMODE == abi::O_WRONLY {
                 return abi::errno(abi::EBADF);
             }
             if len == 0 {
@@ -140,17 +147,15 @@ fn sys_read(fd: u64, buf: u64, len: u64) -> u64 {
                 return abi::errno(abi::EFAULT);
             }
             let buffer = unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, len) };
-            let count = match fs::read_node(file.node, file.offset, buffer) {
+            // Hold the description lock across the I/O and the offset update:
+            // every descriptor that shares this description observes the same
+            // file position, and two of them must not read the same offset.
+            let mut state = file.state();
+            let count = match fs::read_node(file.node, state.offset, buffer) {
                 Ok(count) => count,
                 Err(error) => return vfs_errno(error),
             };
-            if count > 0 {
-                if let Err(error) =
-                    scheduler::current_set_fd_offset(fd as u32, file.offset + count as u64)
-                {
-                    return fd_errno(error);
-                }
-            }
+            state.offset += count as u64;
             count as u64
         }
         FdEntry::Pipe(end) => {
@@ -215,7 +220,9 @@ fn sys_write(fd: u64, buf: u64, len: u64) -> u64 {
         }
         FdEntry::Keyboard => abi::errno(abi::EBADF),
         FdEntry::File(file) => {
-            if file.flags & abi::O_ACCMODE == abi::O_RDONLY {
+            // As in `read`, validate before taking the description lock so the
+            // scheduler re-entered by `current_user_*` is never nested under it.
+            if file.flags() & abi::O_ACCMODE == abi::O_RDONLY {
                 return abi::errno(abi::EBADF);
             }
             if len == 0 {
@@ -229,27 +236,23 @@ fn sys_write(fd: u64, buf: u64, len: u64) -> u64 {
                 return abi::errno(abi::EFAULT);
             }
             let bytes = unsafe { core::slice::from_raw_parts(buf as *const u8, len) };
-            if file.flags & abi::O_APPEND != 0 {
+            // The shared description stays locked so `O_APPEND` and the
+            // position update are atomic with respect to other descriptors
+            // that refer to the same open file.
+            let mut state = file.state();
+            if state.flags & abi::O_APPEND != 0 {
                 let (count, end) = match fs::append_node(file.node, bytes) {
                     Ok(result) => result,
                     Err(error) => return vfs_errno(error),
                 };
-                if let Err(error) = scheduler::current_set_fd_offset(fd as u32, end) {
-                    return fd_errno(error);
-                }
+                state.offset = end;
                 count as u64
             } else {
-                let count = match fs::write_node(file.node, file.offset, bytes) {
+                let count = match fs::write_node(file.node, state.offset, bytes) {
                     Ok(count) => count,
                     Err(error) => return vfs_errno(error),
                 };
-                if count > 0 {
-                    if let Err(error) =
-                        scheduler::current_set_fd_offset(fd as u32, file.offset + count as u64)
-                    {
-                        return fd_errno(error);
-                    }
-                }
+                state.offset += count as u64;
                 count as u64
             }
         }
@@ -369,19 +372,23 @@ fn sys_stat(path: u64, buffer: u64) -> u64 {
 }
 
 fn sys_lseek(fd: u64, offset: u64, whence: u64) -> u64 {
-    let mut file = match scheduler::current_fd_entry(fd as u32) {
+    let file = match scheduler::current_fd_entry(fd as u32) {
         Ok(FdEntry::File(file)) => file,
         Ok(_) => return abi::errno(abi::EINVAL),
         Err(error) => return fd_errno(error),
     };
-    let new_offset = match fs::seek(&mut file, offset as i64, whence as u8) {
+    let mut state = file.state();
+    let mut snapshot = File {
+        node: file.node,
+        offset: state.offset,
+        flags: state.flags,
+    };
+    let new_offset = match fs::seek(&mut snapshot, offset as i64, whence as u8) {
         Ok(offset) => offset,
         Err(error) => return vfs_errno(error),
     };
-    match scheduler::current_set_fd_offset(fd as u32, new_offset) {
-        Ok(()) => new_offset,
-        Err(error) => fd_errno(error),
-    }
+    state.offset = new_offset;
+    new_offset
 }
 
 /// `brk(2)`: the only Phase A call is the classic program break.
@@ -463,7 +470,7 @@ fn sys_ftruncate(fd: u64, length: u64) -> u64 {
         Ok(_) => return abi::errno(abi::EBADF),
         Err(error) => return fd_errno(error),
     };
-    if file.flags & abi::O_ACCMODE == abi::O_RDONLY {
+    if file.flags() & abi::O_ACCMODE == abi::O_RDONLY {
         return abi::errno(abi::EINVAL);
     }
     match fs::truncate_node(file.node, length) {
@@ -554,6 +561,111 @@ fn sys_pipe(fds: u64) -> u64 {
     0
 }
 
+/// Finishes a successful duplicate.
+///
+/// A replaced descriptor may own a pipe endpoint whose destructor re-enters the
+/// scheduler, so it is released here, after `current_dup_*` dropped the
+/// scheduler lock. The inode open count of a replaced file descriptor is
+/// released with `close_node`.
+fn dup_success(outcome: DupOutcome) -> u64 {
+    let replaced_node = outcome.replaced.as_ref().and_then(FdEntry::node);
+    drop(outcome.replaced);
+    if let Some(node) = replaced_node {
+        let _ = fs::close_node(node);
+    }
+    outcome.fd as u64
+}
+
+fn sys_dup(oldfd: u64) -> u64 {
+    match scheduler::current_dup_lowest(oldfd as u32, 0, 0) {
+        Ok(outcome) => dup_success(outcome),
+        Err(error) => fd_errno(error),
+    }
+}
+
+fn sys_dup2(oldfd: u64, newfd: u64) -> u64 {
+    let oldfd = oldfd as u32;
+    let newfd = newfd as u32;
+    if newfd as usize >= MAX_FDS {
+        return abi::errno(abi::EBADF);
+    }
+    // `dup2(oldfd, oldfd)` validates `oldfd` but is otherwise a no-op: it must
+    // not clear `FD_CLOEXEC`.
+    if oldfd == newfd {
+        return match scheduler::current_fd_entry(oldfd) {
+            Ok(_) => newfd as u64,
+            Err(error) => fd_errno(error),
+        };
+    }
+    match scheduler::current_dup_to(oldfd, newfd, 0) {
+        Ok(outcome) => dup_success(outcome),
+        Err(error) => fd_errno(error),
+    }
+}
+
+fn sys_dup3(oldfd: u64, newfd: u64, flags: u64) -> u64 {
+    let oldfd = oldfd as u32;
+    let newfd = newfd as u32;
+    if oldfd == newfd {
+        return abi::errno(abi::EINVAL);
+    }
+    let flags = flags as u32;
+    if flags & !abi::O_CLOEXEC != 0 {
+        return abi::errno(abi::EINVAL);
+    }
+    let cloexec = if flags & abi::O_CLOEXEC != 0 {
+        FD_CLOEXEC
+    } else {
+        0
+    };
+    match scheduler::current_dup_to(oldfd, newfd, cloexec) {
+        Ok(outcome) => dup_success(outcome),
+        Err(error) => fd_errno(error),
+    }
+}
+
+fn sys_fcntl(fd: u64, command: u64, argument: u64) -> u64 {
+    let fd = fd as u32;
+    match command {
+        abi::F_DUPFD | abi::F_DUPFD_CLOEXEC => {
+            // The argument is an `int`; a negative minimum or one outside the
+            // descriptor table cannot name a slot.
+            if (argument as i64) < 0 || argument as usize >= MAX_FDS {
+                return abi::errno(abi::EINVAL);
+            }
+            let cloexec = if command == abi::F_DUPFD_CLOEXEC {
+                FD_CLOEXEC
+            } else {
+                0
+            };
+            match scheduler::current_dup_lowest(fd, argument as u32, cloexec) {
+                Ok(outcome) => dup_success(outcome),
+                Err(error) => fd_errno(error),
+            }
+        }
+        abi::F_GETFD => match scheduler::current_fd_flags(fd) {
+            Ok(flags) => flags as u64,
+            Err(error) => fd_errno(error),
+        },
+        abi::F_SETFD => match scheduler::current_set_fd_flags(fd, argument as u32) {
+            Ok(()) => 0,
+            Err(error) => fd_errno(error),
+        },
+        abi::F_GETFL => match scheduler::current_file_description(fd) {
+            Ok(file) => file.flags() as u64,
+            Err(error) => fd_errno(error),
+        },
+        abi::F_SETFL => match scheduler::current_file_description(fd) {
+            Ok(file) => {
+                file.update_status_flags(argument as u32);
+                0
+            }
+            Err(error) => fd_errno(error),
+        },
+        _ => abi::errno(abi::EINVAL),
+    }
+}
+
 fn sys_fork(frame: &SyscallFrame) -> u64 {
     match scheduler::fork_current(frame) {
         Ok(pid) => {
@@ -565,6 +677,23 @@ fn sys_fork(frame: &SyscallFrame) -> u64 {
             pid as u64
         }
         Err(error) => fork_errno(error),
+    }
+}
+
+/// Closes descriptors marked `FD_CLOEXEC` after a successful `execve`.
+///
+/// The table detaches them under the scheduler lock; pipe endpoints are dropped
+/// and VFS open counts released afterwards, so neither destructor runs while
+/// that lock is held.
+fn close_cloexec_for_exec() {
+    let removed = match scheduler::take_cloexec_fds() {
+        Ok(removed) => removed,
+        Err(_) => return,
+    };
+    let nodes: Vec<u32> = removed.iter().filter_map(FdEntry::node).collect();
+    drop(removed);
+    for node in nodes {
+        let _ = fs::close_node(node);
     }
 }
 
@@ -605,6 +734,7 @@ fn sys_execve(frame: &mut SyscallFrame, path: u64, argv: u64, envp: u64) -> u64 
     // The image is committed; there is no error path left. Exec keeps the
     // blocked mask but resets caught dispositions and discards pending signals.
     let _ = scheduler::reset_signals_for_exec();
+    close_cloexec_for_exec();
     frame.r15 = 0;
     frame.r14 = 0;
     frame.r13 = 0;
