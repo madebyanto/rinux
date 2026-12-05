@@ -167,6 +167,7 @@ pub extern "C" fn rust_main(multiboot_info: usize) -> ! {
     scheduler::yield_now();
     loop {
         cpu::halt();
+        scheduler::yield_now();
         if ps2::take_magic() {
             unsafe { core::ptr::write_volatile(core::ptr::null_mut::<u64>(), 0) };
         }

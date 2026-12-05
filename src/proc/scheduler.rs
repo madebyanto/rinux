@@ -1,4 +1,5 @@
 use super::context::{self, Context};
+use super::dispatch::{self, Slot};
 use super::pid::{Pid, PidAllocator, INIT_PID};
 use super::process::{
     ExitStatus, InterruptedSyscall, MapError, Process, ProcessState, SignalState, TaskEntry,
@@ -1649,6 +1650,42 @@ fn reap_processes() {
     }
 }
 
+struct ProcessTasks<'a>(&'a mut [Option<Process>; MAX_PROCESSES]);
+
+impl ProcessTasks<'_> {
+    fn find_mut(&mut self, pid: Pid) -> Option<&mut Process> {
+        self.0
+            .iter_mut()
+            .flatten()
+            .find(|process| process.pid == pid)
+    }
+}
+
+impl dispatch::Tasks for ProcessTasks<'_> {
+    fn exists(&self, pid: Pid) -> bool {
+        self.0.iter().flatten().any(|process| process.pid == pid)
+    }
+
+    fn is_running(&self, pid: Pid) -> bool {
+        self.0
+            .iter()
+            .flatten()
+            .any(|process| process.pid == pid && process.state == ProcessState::Running)
+    }
+
+    fn set_ready(&mut self, pid: Pid) {
+        if let Some(process) = self.find_mut(pid) {
+            process.state = ProcessState::Ready;
+        }
+    }
+
+    fn set_running(&mut self, pid: Pid) {
+        if let Some(process) = self.find_mut(pid) {
+            process.state = ProcessState::Running;
+        }
+    }
+}
+
 fn schedule() {
     reap_processes();
     let (old_context, new_context, next_top, next_root) = {
@@ -1657,50 +1694,34 @@ fn schedule() {
             return;
         };
 
-        let current = scheduler.current;
+        let switch = dispatch::switch(
+            &mut scheduler.current,
+            &mut scheduler.ready,
+            &mut ProcessTasks(&mut scheduler.processes),
+        );
 
-        if let Some(pid) = current {
-            let requeue = match scheduler.process_mut(pid) {
-                Some(process) if process.state == ProcessState::Running => {
-                    process.state = ProcessState::Ready;
-                    true
-                }
-                _ => false,
-            };
-            if requeue {
-                let _ = scheduler.ready.push(pid);
-            }
-        }
-
-        let next = scheduler.ready.pop();
-
-        let old_context = match current {
-            Some(pid) => match scheduler.process_mut(pid) {
+        let old_context = match switch.from {
+            Slot::Task(pid) => match scheduler.process_mut(pid) {
                 Some(process) => core::ptr::addr_of_mut!(process.context),
                 None => core::ptr::addr_of_mut!(scheduler.idle_context),
             },
-            None => core::ptr::addr_of_mut!(scheduler.idle_context),
+            Slot::Idle => core::ptr::addr_of_mut!(scheduler.idle_context),
         };
 
-        scheduler.current = None;
-
-        let (new_context, next_top, next_root) = match next {
-            Some(pid) => match scheduler.process_mut(pid) {
-                Some(process) => {
-                    process.state = ProcessState::Running;
-                    let context = core::ptr::addr_of_mut!(process.context);
-                    let top = process.kernel_stack_top;
-                    let root = process.address_space.root();
-                    scheduler.current = Some(pid);
-                    (context, top, root)
-                }
+        let (new_context, next_top, next_root) = match switch.to {
+            Slot::Task(pid) => match scheduler.process_mut(pid) {
+                Some(process) => (
+                    core::ptr::addr_of_mut!(process.context),
+                    process.kernel_stack_top,
+                    process.address_space.root(),
+                ),
                 None => (
                     core::ptr::addr_of_mut!(scheduler.idle_context),
                     scheduler.idle_stack_top,
                     paging::kernel_root(),
                 ),
             },
-            None => (
+            Slot::Idle => (
                 core::ptr::addr_of_mut!(scheduler.idle_context),
                 scheduler.idle_stack_top,
                 paging::kernel_root(),
