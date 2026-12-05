@@ -4,7 +4,7 @@ use core::arch::global_asm;
 
 global_asm!(include_str!("../arch/x86_64/context.S"));
 
-pub const KERNEL_STACK_SIZE: usize = 16 * 1024;
+pub const KERNEL_STACK_SIZE: usize = 64 * 1024;
 pub const INITIAL_RFLAGS: u64 = 0x002;
 
 #[repr(C)]

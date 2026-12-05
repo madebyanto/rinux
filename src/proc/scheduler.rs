@@ -1682,6 +1682,8 @@ fn schedule() {
             None => core::ptr::addr_of_mut!(scheduler.idle_context),
         };
 
+        scheduler.current = None;
+
         let (new_context, next_top, next_root) = match next {
             Some(pid) => match scheduler.process_mut(pid) {
                 Some(process) => {
