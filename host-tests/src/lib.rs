@@ -53,6 +53,8 @@ pub mod address_space;
 pub mod ps2;
 #[path = "../../src/drivers/ata.rs"]
 pub mod ata;
+#[path = "../../src/drivers/tty.rs"]
+pub mod tty;
 #[path = "../../src/proc/pid.rs"]
 pub mod pid;
 #[path = "../../src/proc/queue.rs"]

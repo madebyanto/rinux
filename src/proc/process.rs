@@ -187,15 +187,14 @@ pub struct Process {
     pub kernel_stack_top: u64,
     pub context: Context,
     pub address_space: AddressSpace,
-    /// User mappings tracked alongside the page tables.
     pub vma: VmMap,
-    /// First byte of the `brk` heap; zero for a kernel thread.
     pub heap_start: usize,
-    /// Current `brk` value, byte exact as requested by user space.
     pub heap_break: usize,
     pub fds: FdTable,
     pub signals: SignalState,
     pub parent: Option<Pid>,
+    pub pgid: Pid,
+    pub sid: Pid,
     pub waiting_for: Option<WaitTarget>,
     pub exit_status: Option<ExitStatus>,
 }
@@ -228,6 +227,8 @@ impl Process {
             fds: FdTable::new(),
             signals: SignalState::new(),
             parent: None,
+            pgid: pid,
+            sid: pid,
             waiting_for: None,
             exit_status: None,
         })
@@ -236,6 +237,8 @@ impl Process {
     pub fn new_fork(
         pid: Pid,
         parent: Pid,
+        pgid: Pid,
+        sid: Pid,
         address_space: AddressSpace,
         vma: VmMap,
         heap_start: usize,
@@ -259,6 +262,8 @@ impl Process {
             fds,
             signals,
             parent: Some(parent),
+            pgid,
+            sid,
             waiting_for: None,
             exit_status: None,
         })

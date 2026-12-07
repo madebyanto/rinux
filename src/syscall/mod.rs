@@ -6,6 +6,7 @@ use crate::arch::x86_64::gdt;
 use crate::arch::x86_64::syscall::SyscallFrame;
 use crate::console;
 use crate::drivers::ps2;
+use crate::drivers::tty;
 use crate::fs;
 use crate::fs::binfmt_elf;
 use crate::fs::binfmt_elf::LoadError;
@@ -66,6 +67,7 @@ fn dispatch(frame: &mut SyscallFrame) -> u64 {
         Some(abi::Syscall::Open) => sys_open(arg0, arg1, arg2),
         Some(abi::Syscall::Close) => sys_close(arg0),
         Some(abi::Syscall::Stat) => sys_stat(arg0, arg1),
+        Some(abi::Syscall::Ioctl) => sys_ioctl(arg0, arg1, arg2),
         Some(abi::Syscall::Lseek) => sys_lseek(arg0, arg1, arg2),
         Some(abi::Syscall::Mmap) => sys_mmap(arg0, arg1, arg2, frame.r10, frame.r8, frame.r9),
         Some(abi::Syscall::Mprotect) => sys_mprotect(arg0, arg1, arg2),
@@ -92,6 +94,10 @@ fn dispatch(frame: &mut SyscallFrame) -> u64 {
         Some(abi::Syscall::Unlink) => sys_unlink(arg0),
         Some(abi::Syscall::Sync) => sys_sync(),
         Some(abi::Syscall::Exit) => sys_exit(arg0),
+        Some(abi::Syscall::SetPgid) => sys_setpgid(arg0, arg1),
+        Some(abi::Syscall::GetPgid) => sys_getpgid(arg0),
+        Some(abi::Syscall::SetSid) => sys_setsid(),
+        Some(abi::Syscall::GetSid) => sys_getsid(arg0),
         None => abi::errno(abi::ENOSYS),
     }
 }
@@ -106,15 +112,19 @@ fn sys_read(fd: u64, buf: u64, len: u64) -> u64 {
             if len == 0 {
                 return 0;
             }
-            if !scheduler::current_user_writable(buf as usize, 1) {
+            let len = len as usize;
+            if len > MAX_IO {
+                return abi::errno(abi::EINVAL);
+            }
+            if !scheduler::current_user_writable(buf as usize, len) {
                 return abi::errno(abi::EFAULT);
             }
+            let buffer = unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, len) };
             loop {
-                if let Some(key) = ps2::read_key() {
-                    unsafe { core::ptr::write_volatile(buf as *mut u8, key) };
-                    return 1;
+                let n = ps2::read_cooked(buffer);
+                if n > 0 {
+                    return n as u64;
                 }
-                // Retry the keyboard first, then let an interrupting signal win.
                 if scheduler::pending_interrupting().is_some() {
                     scheduler::note_interrupted_syscall(abi::SYS_READ, true);
                     return abi::errno(abi::EINTR);
@@ -1065,6 +1075,139 @@ fn action_to_user(action: SigAction) -> abi::KernelSigAction {
         flags: action.flags,
         restorer: action.restorer,
         mask: action.mask.bits(),
+    }
+}
+
+fn sys_ioctl(fd: u64, request: u64, arg: u64) -> u64 {
+    let entry = match scheduler::current_fd_entry(fd as u32) {
+        Ok(entry) => entry,
+        Err(error) => return fd_errno(error),
+    };
+    let is_tty = matches!(entry, FdEntry::Keyboard | FdEntry::Console);
+    if !is_tty {
+        return abi::errno(abi::ENOTTY);
+    }
+    let req = request as u32;
+    match req {
+        tty::TCGETS => {
+            if !scheduler::current_user_writable(arg as usize, core::mem::size_of::<tty::Termios>()) {
+                return abi::errno(abi::EFAULT);
+            }
+            let termios = cpu::without_interrupts(|| scheduler::TTY.lock().termios);
+            unsafe { core::ptr::write_unaligned(arg as *mut tty::Termios, termios) };
+            0
+        }
+        tty::TCSETS | tty::TCSETSW | tty::TCSETSF => {
+            if !scheduler::current_user_readable(arg as usize, core::mem::size_of::<tty::Termios>()) {
+                return abi::errno(abi::EFAULT);
+            }
+            let new_termios =
+                unsafe { core::ptr::read_unaligned(arg as *const tty::Termios) };
+            cpu::without_interrupts(|| scheduler::TTY.lock().termios = new_termios);
+            0
+        }
+        tty::TIOCGWINSZ => {
+            if !scheduler::current_user_writable(arg as usize, core::mem::size_of::<tty::Winsize>()) {
+                return abi::errno(abi::EFAULT);
+            }
+            let ws = cpu::without_interrupts(|| scheduler::TTY.lock().winsize);
+            unsafe { core::ptr::write_unaligned(arg as *mut tty::Winsize, ws) };
+            0
+        }
+        tty::TIOCSWINSZ => {
+            if !scheduler::current_user_readable(arg as usize, core::mem::size_of::<tty::Winsize>()) {
+                return abi::errno(abi::EFAULT);
+            }
+            let ws = unsafe { core::ptr::read_unaligned(arg as *const tty::Winsize) };
+            cpu::without_interrupts(|| scheduler::TTY.lock().winsize = ws);
+            0
+        }
+        tty::TIOCGPGRP => {
+            if !scheduler::current_user_writable(arg as usize, 4) {
+                return abi::errno(abi::EFAULT);
+            }
+            let pgid = scheduler::get_foreground_pgid();
+            unsafe { core::ptr::write_unaligned(arg as *mut i32, pgid as i32) };
+            0
+        }
+        tty::TIOCSPGRP => {
+            if !scheduler::current_user_readable(arg as usize, 4) {
+                return abi::errno(abi::EFAULT);
+            }
+            let pgid = unsafe { core::ptr::read_unaligned(arg as *const i32) };
+            if pgid <= 0 {
+                return abi::errno(abi::EINVAL);
+            }
+            scheduler::set_foreground_pgid(pgid as u32);
+            0
+        }
+        _ => abi::errno(abi::EINVAL),
+    }
+}
+
+fn sys_setpgid(pid: u64, pgid: u64) -> u64 {
+    let pid = pid as i32;
+    let pgid = pgid as i32;
+    if pid < 0 || pgid < 0 {
+        return abi::errno(abi::EINVAL);
+    }
+    let target_pid = if pid == 0 {
+        match scheduler::current_pid() {
+            Some(p) => p,
+            None => return abi::errno(abi::ESRCH),
+        }
+    } else {
+        pid as u32
+    };
+    let new_pgid = if pgid == 0 { target_pid } else { pgid as u32 };
+    match scheduler::set_pgid(target_pid, new_pgid) {
+        Ok(()) => 0,
+        Err(error) => signal_errno(error),
+    }
+}
+
+fn sys_getpgid(pid: u64) -> u64 {
+    let pid = pid as i32;
+    if pid < 0 {
+        return abi::errno(abi::EINVAL);
+    }
+    let target_pid = if pid == 0 {
+        match scheduler::current_pid() {
+            Some(p) => p,
+            None => return abi::errno(abi::ESRCH),
+        }
+    } else {
+        pid as u32
+    };
+    match scheduler::get_pgid(target_pid) {
+        Some(pgid) => pgid as u64,
+        None => abi::errno(abi::ESRCH),
+    }
+}
+
+fn sys_setsid() -> u64 {
+    match scheduler::set_current_sid() {
+        Ok(sid) => sid as u64,
+        Err(error) => signal_errno(error),
+    }
+}
+
+fn sys_getsid(pid: u64) -> u64 {
+    let pid = pid as i32;
+    if pid < 0 {
+        return abi::errno(abi::EINVAL);
+    }
+    let target_pid = if pid == 0 {
+        match scheduler::current_pid() {
+            Some(p) => p,
+            None => return abi::errno(abi::ESRCH),
+        }
+    } else {
+        pid as u32
+    };
+    match scheduler::get_sid(target_pid) {
+        Some(sid) => sid as u64,
+        None => abi::errno(abi::ESRCH),
     }
 }
 

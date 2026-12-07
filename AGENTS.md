@@ -77,6 +77,20 @@ Do not run `cargo test` inside the repo (even from `host-tests/`): Cargo merges 
 - `exit_current_status` marks the zombie and, under `SCHEDULER`, queues `SIGCHLD` with `Siginfo::child` (CLD_EXITED, or CLD_KILLED/CLD_DUMPED from `ExitStatus::child_info`) to the live original parent only. Orphans reparented to PID 1 get no synthetic `SIGCHLD`, and the `waitpid` wakeup is independent of the signal. A pipe write with no readers raises `SIGPIPE` and returns `-EPIPE`.
 - `can_signal` protects PID 1: only PID 1 may signal itself; any other sender gets `SignalError::PermissionDenied` (`EPERM`). `SIGKILL`/`SIGSTOP` are never catchable, ignorable, or blockable.
 
+### TTY line discipline and ioctl
+
+- The pure line discipline lives in `src/drivers/tty.rs` (`TtyState`, `Termios`, `Winsize`). `TtyState` is fully host-testable: no kernel-only imports, no allocation. The global instance is `scheduler::TTY: SpinLock<TtyState>`, taken with interrupts disabled (lock order: TTY before scheduler, never TTY under scheduler).
+- `Termios` is `repr(C, packed)`, 36 bytes (4 × u32 flags + `c_line: u8` + `c_cc: [u8; 19]`). `Winsize` is `repr(C)`, 8 bytes. Both match the Linux kernel ABI.
+- `input_byte(byte) -> TtyInputAction` is the IRQ-path entry. It never allocates. Echo bytes are queued in a fixed ring (`echo_buf`); the caller drains them with `echo_pop` and writes them to the console after releasing the TTY lock.
+- The PS/2 IRQ (`ps2::handle_interrupt`) now: (1) locks TTY with interrupts disabled, runs `input_byte`, drains the echo buffer, unlocks; (2) writes echo bytes to the console; (3) if `action.signal`, calls `scheduler::handle_tty_signal` (signals the foreground pgid via `send_signal_to_pgid`, then wakes keyboard waiters); otherwise if `action.wake`, calls `wake_keyboard_waiter`.
+- Left Ctrl (scancode `0x1D`/`0x9D`) is tracked in `Keyboard`. `translate_ctrl` maps Ctrl+letter to `letter & 0x1f` and Ctrl+`\` to `0x1c`. Right Ctrl (E0-prefixed) is not tracked.
+- `ps2::read_cooked(buf)` reads from the TTY cooked queue. `sys_read` on `FdEntry::Keyboard` calls it and can return multiple bytes per call (up to `MAX_IO`).
+- Process groups: `Process` carries `pgid: Pid` and `sid: Pid`. `fork` inherits both. `spawn`/`spawn_init` set `pgid = pid`, `sid = pid`. Syscalls `setpgid` (109), `getpgid` (121), `setsid` (112), `getsid` (124) are implemented. `scheduler::foreground_pgid` (default `INIT_PID`) is the TTY foreground group; `TIOCGPGRP`/`TIOCSPGRP` read/write it.
+- `sys_ioctl` (syscall 16) handles `TCGETS`/`TCSETS`/`TCSETSW`/`TCSETSF`, `TIOCGWINSZ`/`TIOCSWINSZ`, `TIOCGPGRP`/`TIOCSPGRP` on `FdEntry::Keyboard` and `FdEntry::Console`. Any other fd returns `-ENOTTY` (25).
+- Group signals from the TTY never target PID 1: `send_signal_to_pgid` skips `INIT_PID` unconditionally, so Ctrl+C sent to the foreground group cannot kill init and panic the kernel.
+- `NOFLSH`: when set, the line buffer is not cleared on `ISIG` characters.
+- Host tests for the discipline live in `host-tests/tests/tty_tests.rs`; ioctl and process-group syscall numbers are tested in `host-tests/tests/syscall_tests.rs`.
+
 ## Conventions
 
 - Commit subjects: `subsystem[, subsystem]: lowercase summary` (for example `mm, proc, fs: ...`).

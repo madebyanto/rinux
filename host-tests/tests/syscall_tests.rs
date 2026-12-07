@@ -3,13 +3,14 @@ use core::mem::size_of;
 use hosttest::syscall_abi::{
     classify, errno, validate_open_flags, KernelSigAction, OpenAccess, Syscall, E2BIG, EBADF,
     EBUSY, ECHILD, EEXIST, EFAULT, EINTR, EINVAL, ENOMEM, ENOSYS, ENOENT, ENOTEMPTY, EOPNOTSUPP,
-    EPERM, EROFS, ESRCH, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL, FD_CLOEXEC,
-    O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DSYNC, O_EXCL, O_NONBLOCK, O_RDONLY, O_RDWR,
-    O_SYNC, O_TRUNC, O_WRONLY, SIGSET_SIZE, SYS_BRK, SYS_CLOSE, SYS_DUP, SYS_DUP2, SYS_DUP3,
-    SYS_EXECVE, SYS_EXIT, SYS_FCNTL, SYS_FORK, SYS_FTRUNCATE, SYS_GETPID, SYS_KILL, SYS_LSEEK,
-    SYS_MKDIR, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RENAME,
-    SYS_RMDIR, SYS_RT_SIGACTION, SYS_RT_SIGPROCMASK, SYS_RT_SIGRETURN, SYS_STAT, SYS_SYNC,
-    SYS_TRUNCATE, SYS_UNLINK, SYS_WAITPID, SYS_WRITE,
+    EPERM, EROFS, ESRCH, ENOTTY, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL,
+    FD_CLOEXEC, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DSYNC, O_EXCL, O_NONBLOCK, O_RDONLY,
+    O_RDWR, O_SYNC, O_TRUNC, O_WRONLY, SIGSET_SIZE, SYS_BRK, SYS_CLOSE, SYS_DUP, SYS_DUP2,
+    SYS_DUP3, SYS_EXECVE, SYS_EXIT, SYS_FCNTL, SYS_FORK, SYS_FTRUNCATE, SYS_GETPID,
+    SYS_GETPGID, SYS_GETSID, SYS_IOCTL, SYS_KILL, SYS_LSEEK, SYS_MKDIR, SYS_MMAP,
+    SYS_MPROTECT, SYS_MUNMAP, SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RENAME, SYS_RMDIR,
+    SYS_RT_SIGACTION, SYS_RT_SIGPROCMASK, SYS_RT_SIGRETURN, SYS_SETPGID, SYS_SETSID, SYS_STAT,
+    SYS_SYNC, SYS_TRUNCATE, SYS_UNLINK, SYS_WAITPID, SYS_WRITE,
 };
 
 #[test]
@@ -45,6 +46,11 @@ fn classifies_linux_syscall_numbers() {
     assert_eq!(classify(SYS_UNLINK), Some(Syscall::Unlink));
     assert_eq!(classify(SYS_SYNC), Some(Syscall::Sync));
     assert_eq!(classify(SYS_EXIT), Some(Syscall::Exit));
+    assert_eq!(classify(SYS_IOCTL), Some(Syscall::Ioctl));
+    assert_eq!(classify(SYS_SETPGID), Some(Syscall::SetPgid));
+    assert_eq!(classify(SYS_GETPGID), Some(Syscall::GetPgid));
+    assert_eq!(classify(SYS_SETSID), Some(Syscall::SetSid));
+    assert_eq!(classify(SYS_GETSID), Some(Syscall::GetSid));
 }
 
 #[test]
@@ -141,6 +147,25 @@ fn kernel_sigaction_matches_the_linux_abi() {
     assert_eq!(SYS_RT_SIGPROCMASK, 14);
     assert_eq!(SYS_RT_SIGRETURN, 15);
     assert_eq!(SYS_KILL, 62);
+}
+
+#[test]
+fn enotty_is_25() {
+    assert_eq!(ENOTTY, 25);
+    assert_eq!(errno(ENOTTY), (-(ENOTTY as i64)) as u64);
+}
+
+#[test]
+fn ioctl_syscall_number_is_16() {
+    assert_eq!(SYS_IOCTL, 16);
+}
+
+#[test]
+fn process_group_syscall_numbers() {
+    assert_eq!(SYS_SETPGID, 109);
+    assert_eq!(SYS_GETPGID, 121);
+    assert_eq!(SYS_SETSID, 112);
+    assert_eq!(SYS_GETSID, 124);
 }
 
 #[test]

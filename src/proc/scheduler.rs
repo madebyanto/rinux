@@ -16,6 +16,7 @@ use crate::arch::x86_64::cpu;
 use crate::arch::x86_64::frame::UserContext;
 use crate::arch::x86_64::gdt;
 use crate::arch::x86_64::syscall::SyscallFrame;
+use crate::drivers::tty::{TtySignal, TtyState};
 use crate::fs::fd::{DupOutcome, FdEntry, FdError, FdFlags, FdTable, FileDescription};
 use crate::fs::pipe::PipeDirection;
 use crate::mm::address_space::AddressSpace;
@@ -122,9 +123,12 @@ struct Scheduler {
     pipe_waiters: [PipeWaiters; MAX_PIPES],
     ticks_remaining: u32,
     timeslice_ticks: u32,
+    foreground_pgid: Pid,
 }
 
 static SCHEDULER: SpinLock<Option<Scheduler>> = SpinLock::new(None);
+
+pub static TTY: SpinLock<TtyState> = SpinLock::new(TtyState::new());
 
 impl Scheduler {
     fn new(timeslice_ticks: u32) -> Self {
@@ -140,6 +144,7 @@ impl Scheduler {
             pipe_waiters: core::array::from_fn(|_| PipeWaiters::new()),
             ticks_remaining: timeslice_ticks,
             timeslice_ticks,
+            foreground_pgid: INIT_PID,
         }
     }
 
@@ -441,7 +446,7 @@ pub fn fork_current(frame: &SyscallFrame) -> Result<Pid, ForkError> {
         let mut guard = SCHEDULER.lock();
         let scheduler = guard.as_mut().ok_or(ForkError::NoCurrent)?;
         let parent_pid = scheduler.current.ok_or(ForkError::NoCurrent)?;
-        let (address_space, vma, heap_start, heap_break, fds, signals) = {
+        let (address_space, vma, heap_start, heap_break, fds, signals, pgid, sid) = {
             let parent = scheduler
                 .process_mut(parent_pid)
                 .ok_or(ForkError::NoCurrent)?;
@@ -456,6 +461,8 @@ pub fn fork_current(frame: &SyscallFrame) -> Result<Pid, ForkError> {
                 parent.heap_break,
                 parent.fds.clone(),
                 SignalState::forked(&parent.signals),
+                parent.pgid,
+                parent.sid,
             )
         };
         let slot = scheduler
@@ -472,6 +479,8 @@ pub fn fork_current(frame: &SyscallFrame) -> Result<Pid, ForkError> {
         let process = Process::new_fork(
             pid,
             parent_pid,
+            pgid,
+            sid,
             address_space,
             vma,
             heap_start,
@@ -668,6 +677,129 @@ pub fn send_signal_all(signal: Option<Signal>) -> Result<(), SignalError> {
         }
         Ok(())
     })
+}
+
+pub fn send_signal_to_pgid(pgid: Pid, signal: Signal) {
+    cpu::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let Some(scheduler) = guard.as_mut() else {
+            return;
+        };
+        let mut targets = [None; MAX_PROCESSES];
+        let mut count = 0;
+        for process in scheduler.processes.iter().flatten() {
+            if process.pgid == pgid && process.pid != INIT_PID && count < MAX_PROCESSES {
+                targets[count] = Some(process.pid);
+                count += 1;
+            }
+        }
+        for target in targets.iter().take(count).flatten() {
+            let _ = scheduler.queue_signal(*target, signal, Siginfo::user(signal));
+        }
+    });
+}
+
+pub fn get_foreground_pgid() -> Pid {
+    cpu::without_interrupts(|| {
+        let guard = SCHEDULER.lock();
+        guard
+            .as_ref()
+            .map(|s| s.foreground_pgid)
+            .unwrap_or(INIT_PID)
+    })
+}
+
+pub fn set_foreground_pgid(pgid: Pid) {
+    cpu::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        if let Some(scheduler) = guard.as_mut() {
+            scheduler.foreground_pgid = pgid;
+        }
+    });
+}
+
+pub fn current_pgid() -> Option<Pid> {
+    cpu::without_interrupts(|| {
+        let guard = SCHEDULER.lock();
+        let scheduler = guard.as_ref()?;
+        let pid = scheduler.current?;
+        scheduler.process(pid).map(|p| p.pgid)
+    })
+}
+
+pub fn current_sid() -> Option<Pid> {
+    cpu::without_interrupts(|| {
+        let guard = SCHEDULER.lock();
+        let scheduler = guard.as_ref()?;
+        let pid = scheduler.current?;
+        scheduler.process(pid).map(|p| p.sid)
+    })
+}
+
+pub fn set_current_pgid(pgid: Pid) -> Result<(), SignalError> {
+    cpu::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let scheduler = guard.as_mut().ok_or(SignalError::NotInitialized)?;
+        let pid = scheduler.current.ok_or(SignalError::NoCurrentProcess)?;
+        let process = scheduler
+            .process_mut(pid)
+            .ok_or(SignalError::NoCurrentProcess)?;
+        process.pgid = pgid;
+        Ok(())
+    })
+}
+
+pub fn set_current_sid() -> Result<Pid, SignalError> {
+    cpu::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let scheduler = guard.as_mut().ok_or(SignalError::NotInitialized)?;
+        let pid = scheduler.current.ok_or(SignalError::NoCurrentProcess)?;
+        let process = scheduler
+            .process_mut(pid)
+            .ok_or(SignalError::NoCurrentProcess)?;
+        process.pgid = pid;
+        process.sid = pid;
+        Ok(pid)
+    })
+}
+
+pub fn get_pgid(target: Pid) -> Option<Pid> {
+    cpu::without_interrupts(|| {
+        let guard = SCHEDULER.lock();
+        let scheduler = guard.as_ref()?;
+        scheduler.process(target).map(|p| p.pgid)
+    })
+}
+
+pub fn get_sid(target: Pid) -> Option<Pid> {
+    cpu::without_interrupts(|| {
+        let guard = SCHEDULER.lock();
+        let scheduler = guard.as_ref()?;
+        scheduler.process(target).map(|p| p.sid)
+    })
+}
+
+pub fn set_pgid(target: Pid, pgid: Pid) -> Result<(), SignalError> {
+    cpu::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let scheduler = guard.as_mut().ok_or(SignalError::NotInitialized)?;
+        let process = scheduler
+            .process_mut(target)
+            .ok_or(SignalError::NoSuchProcess)?;
+        process.pgid = pgid;
+        Ok(())
+    })
+}
+
+pub fn handle_tty_signal(signal: TtySignal) {
+    let sig = match signal {
+        TtySignal::Int => Signal::INT,
+        TtySignal::Quit => Signal::QUIT,
+        TtySignal::Tstp => Signal::TSTP,
+    };
+    let pgid = get_foreground_pgid();
+    send_signal_to_pgid(pgid, sig);
+    wake_keyboard_waiter();
 }
 
 /// Existence and permission check for `kill(pid, 0)`.

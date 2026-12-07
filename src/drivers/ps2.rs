@@ -13,6 +13,8 @@ const LEFT_SHIFT: u8 = 0x2A;
 const LEFT_SHIFT_RELEASE: u8 = LEFT_SHIFT | SCANCODE_RELEASE;
 const RIGHT_SHIFT: u8 = 0x36;
 const RIGHT_SHIFT_RELEASE: u8 = RIGHT_SHIFT | SCANCODE_RELEASE;
+const LEFT_CTRL: u8 = 0x1D;
+const LEFT_CTRL_RELEASE: u8 = LEFT_CTRL | SCANCODE_RELEASE;
 
 #[cfg(target_os = "none")]
 const DATA_PORT: u16 = 0x60;
@@ -100,6 +102,7 @@ impl KeyBuffer {
 
 pub struct Keyboard {
     shift: bool,
+    ctrl: bool,
     magic: bool,
     buffer: KeyBuffer,
 }
@@ -108,6 +111,7 @@ impl Keyboard {
     pub const fn new() -> Self {
         Self {
             shift: false,
+            ctrl: false,
             magic: false,
             buffer: KeyBuffer::new(),
         }
@@ -123,6 +127,14 @@ impl Keyboard {
                 self.shift = false;
                 None
             }
+            LEFT_CTRL => {
+                self.ctrl = true;
+                None
+            }
+            LEFT_CTRL_RELEASE => {
+                self.ctrl = false;
+                None
+            }
             F12 => {
                 self.magic = true;
                 None
@@ -131,7 +143,11 @@ impl Keyboard {
                 if scancode & SCANCODE_RELEASE != 0 {
                     return None;
                 }
-                let key = translate(scancode, self.shift)?;
+                let key = if self.ctrl {
+                    translate_ctrl(scancode)?
+                } else {
+                    translate(scancode, self.shift)?
+                };
                 let _ = self.buffer.push(key);
                 Some(key)
             }
@@ -151,6 +167,11 @@ impl Keyboard {
     #[allow(dead_code)]
     pub fn shift_pressed(&self) -> bool {
         self.shift
+    }
+
+    #[allow(dead_code)]
+    pub fn ctrl_pressed(&self) -> bool {
+        self.ctrl
     }
 
     #[allow(dead_code)]
@@ -220,6 +241,46 @@ pub fn translate(scancode: u8, shift: bool) -> Option<u8> {
     })
 }
 
+pub fn translate_ctrl(scancode: u8) -> Option<u8> {
+    if scancode & SCANCODE_RELEASE != 0 {
+        return None;
+    }
+    let base = match scancode {
+        0x10 => b'q',
+        0x11 => b'w',
+        0x12 => b'e',
+        0x13 => b'r',
+        0x14 => b't',
+        0x15 => b'y',
+        0x16 => b'u',
+        0x17 => b'i',
+        0x18 => b'o',
+        0x19 => b'p',
+        0x1E => b'a',
+        0x1F => b's',
+        0x20 => b'd',
+        0x21 => b'f',
+        0x22 => b'g',
+        0x23 => b'h',
+        0x24 => b'j',
+        0x25 => b'k',
+        0x26 => b'l',
+        0x2C => b'z',
+        0x2D => b'x',
+        0x2E => b'c',
+        0x2F => b'v',
+        0x30 => b'b',
+        0x31 => b'n',
+        0x32 => b'm',
+        0x2B => b'\\',
+        _ => return None,
+    };
+    if base == b'\\' {
+        return Some(0x1c);
+    }
+    Some(base & 0x1f)
+}
+
 fn pick(shift: bool, normal: u8, shifted: u8) -> u8 {
     if shift {
         shifted
@@ -259,13 +320,54 @@ pub fn handle_interrupt() {
         return;
     }
     let scancode = unsafe { inb(DATA_PORT) };
-    KEYBOARD.lock().handle_scancode(scancode);
-    crate::proc::scheduler::wake_keyboard_waiter();
+    let raw_key = KEYBOARD.lock().handle_scancode(scancode);
+    if let Some(key) = raw_key {
+        let (action, echo_bytes) = cpu::without_interrupts(|| {
+            let mut tty = crate::proc::scheduler::TTY.lock();
+            let action = tty.input_byte(key);
+            let mut echo = [0u8; crate::drivers::tty::ECHO_CAPACITY];
+            let mut echo_len = 0;
+            while let Some(b) = tty.echo_pop() {
+                if echo_len < echo.len() {
+                    echo[echo_len] = b;
+                    echo_len += 1;
+                }
+            }
+            (action, (echo, echo_len))
+        });
+        let (echo, echo_len) = echo_bytes;
+        for &b in echo.iter().take(echo_len) {
+            crate::console::write_byte(b);
+        }
+        if let Some(signal) = action.signal {
+            crate::proc::scheduler::handle_tty_signal(signal);
+        } else if action.wake {
+            crate::proc::scheduler::wake_keyboard_waiter();
+        }
+    }
 }
 
 #[cfg(target_os = "none")]
 pub fn read_key() -> Option<u8> {
-    cpu::without_interrupts(|| KEYBOARD.lock().read_key())
+    cpu::without_interrupts(|| {
+        let mut tty = crate::proc::scheduler::TTY.lock();
+        let mut buf = [0u8; 1];
+        if tty.cooked_read(&mut buf) > 0 {
+            Some(buf[0])
+        } else {
+            None
+        }
+    })
+}
+
+#[cfg(target_os = "none")]
+pub fn cooked_available() -> bool {
+    cpu::without_interrupts(|| crate::proc::scheduler::TTY.lock().cooked_available())
+}
+
+#[cfg(target_os = "none")]
+pub fn read_cooked(buf: &mut [u8]) -> usize {
+    cpu::without_interrupts(|| crate::proc::scheduler::TTY.lock().cooked_read(buf))
 }
 
 #[cfg(target_os = "none")]

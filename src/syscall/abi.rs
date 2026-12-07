@@ -1,6 +1,7 @@
 use core::mem::size_of;
 
 pub const SYS_READ: u64 = 0;
+pub const SYS_IOCTL: u64 = 16;
 pub const SYS_WRITE: u64 = 1;
 pub const SYS_OPEN: u64 = 2;
 pub const SYS_CLOSE: u64 = 3;
@@ -31,6 +32,10 @@ pub const SYS_RMDIR: u64 = 84;
 pub const SYS_UNLINK: u64 = 87;
 pub const SYS_SYNC: u64 = 162;
 pub const SYS_DUP3: u64 = 292;
+pub const SYS_SETPGID: u64 = 109;
+pub const SYS_GETPGID: u64 = 121;
+pub const SYS_SETSID: u64 = 112;
+pub const SYS_GETSID: u64 = 124;
 
 pub const EPERM: i64 = 1;
 pub const ENOENT: i64 = 2;
@@ -60,6 +65,7 @@ pub const EROFS: i64 = 30;
 pub const ENAMETOOLONG: i64 = 36;
 pub const ENOSYS: i64 = 38;
 pub const EOPNOTSUPP: i64 = 95;
+pub const ENOTTY: i64 = 25;
 
 /// `open` flags live in the VFS layer so filesystem code can use them too.
 #[allow(unused_imports)]
@@ -119,6 +125,7 @@ pub enum Syscall {
     Open,
     Close,
     Stat,
+    Ioctl,
     Lseek,
     Mmap,
     Mprotect,
@@ -145,6 +152,10 @@ pub enum Syscall {
     Unlink,
     Sync,
     Exit,
+    SetPgid,
+    GetPgid,
+    SetSid,
+    GetSid,
 }
 
 pub fn classify(number: u64) -> Option<Syscall> {
@@ -154,6 +165,7 @@ pub fn classify(number: u64) -> Option<Syscall> {
         SYS_OPEN => Some(Syscall::Open),
         SYS_CLOSE => Some(Syscall::Close),
         SYS_STAT => Some(Syscall::Stat),
+        SYS_IOCTL => Some(Syscall::Ioctl),
         SYS_LSEEK => Some(Syscall::Lseek),
         SYS_MMAP => Some(Syscall::Mmap),
         SYS_MPROTECT => Some(Syscall::Mprotect),
@@ -180,6 +192,10 @@ pub fn classify(number: u64) -> Option<Syscall> {
         SYS_UNLINK => Some(Syscall::Unlink),
         SYS_SYNC => Some(Syscall::Sync),
         SYS_EXIT => Some(Syscall::Exit),
+        SYS_SETPGID => Some(Syscall::SetPgid),
+        SYS_GETPGID => Some(Syscall::GetPgid),
+        SYS_SETSID => Some(Syscall::SetSid),
+        SYS_GETSID => Some(Syscall::GetSid),
         _ => None,
     }
 }
