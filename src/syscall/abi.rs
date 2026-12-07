@@ -1,6 +1,8 @@
 use core::mem::size_of;
 
 pub const SYS_READ: u64 = 0;
+pub const SYS_POLL: u64 = 7;
+pub const SYS_SELECT: u64 = 23;
 pub const SYS_IOCTL: u64 = 16;
 pub const SYS_WRITE: u64 = 1;
 pub const SYS_OPEN: u64 = 2;
@@ -36,6 +38,8 @@ pub const SYS_SETPGID: u64 = 109;
 pub const SYS_GETPGID: u64 = 121;
 pub const SYS_SETSID: u64 = 112;
 pub const SYS_GETSID: u64 = 124;
+pub const SYS_PSELECT6: u64 = 270;
+pub const SYS_PPOLL: u64 = 271;
 
 pub const EPERM: i64 = 1;
 pub const ENOENT: i64 = 2;
@@ -156,6 +160,10 @@ pub enum Syscall {
     GetPgid,
     SetSid,
     GetSid,
+    Poll,
+    Select,
+    Ppoll,
+    Pselect6,
 }
 
 pub fn classify(number: u64) -> Option<Syscall> {
@@ -196,6 +204,10 @@ pub fn classify(number: u64) -> Option<Syscall> {
         SYS_GETPGID => Some(Syscall::GetPgid),
         SYS_SETSID => Some(Syscall::SetSid),
         SYS_GETSID => Some(Syscall::GetSid),
+        SYS_POLL => Some(Syscall::Poll),
+        SYS_SELECT => Some(Syscall::Select),
+        SYS_PPOLL => Some(Syscall::Ppoll),
+        SYS_PSELECT6 => Some(Syscall::Pselect6),
         _ => None,
     }
 }

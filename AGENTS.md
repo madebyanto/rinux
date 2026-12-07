@@ -79,7 +79,7 @@ Do not run `cargo test` inside the repo (even from `host-tests/`): Cargo merges 
 
 ### TTY line discipline and ioctl
 
-- The pure line discipline lives in `src/drivers/tty.rs` (`TtyState`, `Termios`, `Winsize`). `TtyState` is fully host-testable: no kernel-only imports, no allocation. The global instance is `scheduler::TTY: SpinLock<TtyState>`, taken with interrupts disabled (lock order: TTY before scheduler, never TTY under scheduler).
+- The pure line discipline lives in `src/drivers/tty.rs` (`TtyState`, `Termios`, `Winsize`). `TtyState` is fully host-testable: no kernel-only imports, no allocation. The global instance is `scheduler::TTY: SpinLock<TtyState>`, taken with interrupts disabled (lock order: `SCHEDULER` → `TTY`; never take `TTY` while holding `SCHEDULER` from a non-IRQ path, and never re-enter `SCHEDULER` while holding `TTY`).
 - `Termios` is `repr(C, packed)`, 36 bytes (4 × u32 flags + `c_line: u8` + `c_cc: [u8; 19]`). `Winsize` is `repr(C)`, 8 bytes. Both match the Linux kernel ABI.
 - `input_byte(byte) -> TtyInputAction` is the IRQ-path entry. It never allocates. Echo bytes are queued in a fixed ring (`echo_buf`); the caller drains them with `echo_pop` and writes them to the console after releasing the TTY lock.
 - The PS/2 IRQ (`ps2::handle_interrupt`) now: (1) locks TTY with interrupts disabled, runs `input_byte`, drains the echo buffer, unlocks; (2) writes echo bytes to the console; (3) if `action.signal`, calls `scheduler::handle_tty_signal` (signals the foreground pgid via `send_signal_to_pgid`, then wakes keyboard waiters); otherwise if `action.wake`, calls `wake_keyboard_waiter`.
@@ -90,6 +90,19 @@ Do not run `cargo test` inside the repo (even from `host-tests/`): Cargo merges 
 - Group signals from the TTY never target PID 1: `send_signal_to_pgid` skips `INIT_PID` unconditionally, so Ctrl+C sent to the foreground group cannot kill init and panic the kernel.
 - `NOFLSH`: when set, the line buffer is not cleared on `ISIG` characters.
 - Host tests for the discipline live in `host-tests/tests/tty_tests.rs`; ioctl and process-group syscall numbers are tested in `host-tests/tests/syscall_tests.rs`.
+
+### I/O multiplexing (poll, select, ppoll, pselect6)
+
+- Pure, host-testable constants and helpers live in `src/fs/poll.rs` (included in host tests via `host-tests/src/fs.rs`). Syscall numbers: `SYS_POLL=7`, `SYS_SELECT=23`, `SYS_PSELECT6=270`, `SYS_PPOLL=271`.
+- `PollFd` is `repr(C)`, 8 bytes. `TimeSpec`/`TimeVal` are 16 bytes each. `FdSet` is `u64` (up to 64 fds). `MAX_POLL_FDS=16` caps the nfds argument for both poll and select paths.
+- Timeout arithmetic: `ms_to_ticks(ms, hz)` converts a millisecond count to PIT ticks with ceiling division. `timespec_to_ms`/`timeval_to_ms` return `None` for invalid (negative or out-of-range) values. The PIT runs at 100 Hz (10 ms/tick); `Scheduler.ticks` is a monotonic `u64` counter incremented in `on_timer_tick`. Each `Process` carries `wake_at: Option<u64>`; `on_timer_tick` wakes any blocked process whose deadline has passed.
+- `scheduler::block_on_poll(deadline_ticks, want_keyboard, pipes, ready)` registers the current task on keyboard waiters and/or pipe queues as needed, sets `wake_at`, marks it Blocked, calls `schedule()`, then deregisters from every queue on return. The caller re-checks readiness after wakeup before looping or returning.
+- `block_on_keyboard(ready: F)` takes a predicate that is re-evaluated inside the `SCHEDULER` lock before sleeping, closing the check/register race. The predicate may take the `TTY` lock (permitted: `SCHEDULER` → `TTY`).
+- `wake_keyboard_waiter` wakes **all** blocked keyboard waiters, not just one.
+- `ppoll` and `pselect6` accept an optional signal mask. `install_poll_sigmask` saves the current mask, installs the temporary one, and stores the original in `SignalState.saved_sigmask`. `restore_poll_sigmask` reinstalls the original and clears `saved_sigmask`. `plan_delivery` uses `saved_sigmask.take()` as the frame's saved mask so `rt_sigreturn` restores the original mask after a signal handler returns. `SA_RESTART` does **not** apply to poll/select/ppoll/pselect6: they always return `-EINTR` when interrupted.
+- `pselect6`'s sixth argument is a pointer to `{ss: *sigset_t, ss_len: usize}`, not a sigset directly (`Pselect6Data` struct).
+- `cooked_read_outcome` returns `CookedOutcome::Eof` when the Ctrl+D (0xFF) marker is consumed with no data, `Data(n)` otherwise. `ps2::read_cooked_outcome` exposes this for `sys_read`; `ps2::cooked_available` is the predicate passed to `block_on_keyboard`.
+- Host tests: `host-tests/tests/poll_tests.rs` (layout, constants, timeout math, fdset ops); syscall numbers tested in `host-tests/tests/syscall_tests.rs`.
 
 ## Conventions
 

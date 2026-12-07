@@ -371,6 +371,11 @@ pub fn read_cooked(buf: &mut [u8]) -> usize {
 }
 
 #[cfg(target_os = "none")]
+pub fn read_cooked_outcome(buf: &mut [u8]) -> crate::drivers::tty::CookedOutcome {
+    cpu::without_interrupts(|| crate::proc::scheduler::TTY.lock().cooked_read_outcome(buf))
+}
+
+#[cfg(target_os = "none")]
 pub fn take_magic() -> bool {
     cpu::without_interrupts(|| KEYBOARD.lock().take_magic())
 }

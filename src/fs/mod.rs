@@ -4,6 +4,7 @@ pub mod ext2;
 pub mod fd;
 pub mod mbr;
 pub mod pipe;
+pub mod poll;
 pub mod vfs;
 
 use crate::drivers::ata;

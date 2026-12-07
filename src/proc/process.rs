@@ -79,6 +79,11 @@ pub struct SignalState {
     /// next delivery attempt runs, so a stale record can never restart a
     /// later, unrelated syscall.
     pub interrupted_syscall: Option<InterruptedSyscall>,
+    /// Original signal mask saved by ppoll/pselect6 before installing the
+    /// temporary mask.  When `plan_delivery` delivers a handler it moves this
+    /// into the frame so `rt_sigreturn` restores the right mask; on the
+    /// non-signal path the syscall restores it directly and clears this field.
+    pub saved_sigmask: Option<SigSet>,
 }
 
 impl SignalState {
@@ -91,6 +96,7 @@ impl SignalState {
             depth: 0,
             interrupted: false,
             interrupted_syscall: None,
+            saved_sigmask: None,
         }
     }
 
@@ -105,6 +111,7 @@ impl SignalState {
             depth: 0,
             interrupted: false,
             interrupted_syscall: None,
+            saved_sigmask: None,
         }
     }
 
@@ -197,6 +204,7 @@ pub struct Process {
     pub sid: Pid,
     pub waiting_for: Option<WaitTarget>,
     pub exit_status: Option<ExitStatus>,
+    pub wake_at: Option<u64>,
 }
 
 impl Process {
@@ -231,6 +239,7 @@ impl Process {
             sid: pid,
             waiting_for: None,
             exit_status: None,
+            wake_at: None,
         })
     }
 
@@ -266,6 +275,7 @@ impl Process {
             sid,
             waiting_for: None,
             exit_status: None,
+            wake_at: None,
         })
     }
 

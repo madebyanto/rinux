@@ -13,6 +13,7 @@ use crate::fs::binfmt_elf::LoadError;
 use crate::fs::elf;
 use crate::fs::fd::{DupOutcome, FdEntry, FdError, FD_CLOEXEC, MAX_FDS};
 use crate::fs::pipe::{self, PipeDirection};
+use crate::fs::poll;
 use crate::fs::vfs::{File, FileType, VfsError};
 use crate::mm::uaccess;
 use crate::mm::vma;
@@ -98,6 +99,12 @@ fn dispatch(frame: &mut SyscallFrame) -> u64 {
         Some(abi::Syscall::GetPgid) => sys_getpgid(arg0),
         Some(abi::Syscall::SetSid) => sys_setsid(),
         Some(abi::Syscall::GetSid) => sys_getsid(arg0),
+        Some(abi::Syscall::Poll) => sys_poll(arg0, arg1, arg2),
+        Some(abi::Syscall::Select) => sys_select(arg0, arg1, arg2, frame.r10, frame.r8),
+        Some(abi::Syscall::Ppoll) => sys_ppoll(frame, arg0, arg1, arg2, frame.r10, frame.r8),
+        Some(abi::Syscall::Pselect6) => {
+            sys_pselect6(frame, arg0, arg1, arg2, frame.r10, frame.r8, frame.r9)
+        }
         None => abi::errno(abi::ENOSYS),
     }
 }
@@ -121,15 +128,16 @@ fn sys_read(fd: u64, buf: u64, len: u64) -> u64 {
             }
             let buffer = unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, len) };
             loop {
-                let n = ps2::read_cooked(buffer);
-                if n > 0 {
-                    return n as u64;
+                match ps2::read_cooked_outcome(buffer) {
+                    crate::drivers::tty::CookedOutcome::Data(n) => return n as u64,
+                    crate::drivers::tty::CookedOutcome::Eof => return 0,
+                    crate::drivers::tty::CookedOutcome::Empty => {}
                 }
                 if scheduler::pending_interrupting().is_some() {
                     scheduler::note_interrupted_syscall(abi::SYS_READ, true);
                     return abi::errno(abi::EINTR);
                 }
-                match scheduler::block_on_keyboard() {
+                match scheduler::block_on_keyboard(|| ps2::cooked_available()) {
                     Ok(()) => {}
                     Err(scheduler::SchedulerError::KeyboardQueueFull) => {
                         return abi::errno(abi::EAGAIN)
@@ -1282,4 +1290,492 @@ fn vfs_errno(error: VfsError) -> u64 {
         VfsError::NoSpace => abi::errno(abi::ENOSPC),
         VfsError::FileTooLarge => abi::errno(abi::EFBIG),
     }
+}
+
+fn install_poll_sigmask(sigmask_ptr: u64, sigsetsize: u64) -> Option<crate::proc::signal::SigSet> {
+    if sigmask_ptr == 0 {
+        return None;
+    }
+    if sigsetsize != abi::SIGSET_SIZE as u64 {
+        return None;
+    }
+    if !scheduler::current_user_readable(sigmask_ptr as usize, abi::SIGSET_SIZE) {
+        return None;
+    }
+    let bits = unsafe { core::ptr::read_unaligned(sigmask_ptr as *const u64) };
+    let new_mask = SigSet::from_bits(bits).without_uncatchable();
+    let original = scheduler::blocked_signals().ok()?;
+    let _ = scheduler::set_blocked_signals(scheduler::SIG_SETMASK, new_mask);
+    scheduler::set_saved_sigmask(original);
+    Some(original)
+}
+
+fn restore_poll_sigmask(saved: Option<crate::proc::signal::SigSet>) {
+    if let Some(mask) = saved {
+        let _ = scheduler::set_blocked_signals(scheduler::SIG_SETMASK, mask);
+        let _ = scheduler::take_saved_sigmask();
+    }
+}
+
+fn fd_poll_revents(entry: &FdEntry, events: i16) -> (i16, bool, Option<(usize, PipeDirection)>) {
+    match entry {
+        FdEntry::Keyboard => {
+            let can_read = ps2::cooked_available();
+            let r = if can_read { poll::POLLIN | poll::POLLRDNORM } else { 0 };
+            let r = r & (events | poll::POLLERR | poll::POLLHUP);
+            let wait_kbd = !can_read && (events & (poll::POLLIN | poll::POLLRDNORM)) != 0;
+            (r, wait_kbd, None)
+        }
+        FdEntry::Console => {
+            let r = (poll::POLLOUT | poll::POLLWRNORM) & (events | poll::POLLERR | poll::POLLHUP);
+            (r, false, None)
+        }
+        FdEntry::File(file) => {
+            let flags = file.flags() & abi::O_ACCMODE;
+            let readable = flags != abi::O_WRONLY;
+            let writable = flags != abi::O_RDONLY;
+            let mut r: i16 = 0;
+            if readable && (events & (poll::POLLIN | poll::POLLRDNORM)) != 0 {
+                r |= poll::POLLIN | poll::POLLRDNORM;
+            }
+            if writable && (events & (poll::POLLOUT | poll::POLLWRNORM)) != 0 {
+                r |= poll::POLLOUT | poll::POLLWRNORM;
+            }
+            (r, false, None)
+        }
+        FdEntry::Pipe(end) => {
+            let dir = if end.direction() == PipeDirection::Read {
+                PipeDirection::Read
+            } else {
+                PipeDirection::Write
+            };
+            let (ready_bit, ready) = match dir {
+                PipeDirection::Read => (poll::POLLIN | poll::POLLRDNORM, end.readable()),
+                PipeDirection::Write => (poll::POLLOUT | poll::POLLWRNORM, end.writable()),
+            };
+            let r = if ready { ready_bit & (events | poll::POLLERR | poll::POLLHUP) } else { 0 };
+            if end.direction() == PipeDirection::Write && end.writable() {
+                let state = r;
+                let _ = state;
+            }
+            let wait_pipe = if !ready && (events & ready_bit) != 0 {
+                Some((end.id(), dir))
+            } else {
+                None
+            };
+            (r, false, wait_pipe)
+        }
+    }
+}
+
+fn do_poll(
+    pollfds: &mut [poll::PollFd],
+    entries: &[Option<FdEntry>],
+    deadline: Option<u64>,
+    syscall_number: u64,
+) -> u64 {
+    let nfds = pollfds.len();
+    loop {
+        let mut total: i32 = 0;
+        let mut want_kbd = false;
+        let mut pipe_subs = [(0usize, PipeDirection::Read); poll::MAX_POLL_FDS];
+        let mut pipe_count = 0;
+
+        for i in 0..nfds {
+            pollfds[i].revents = 0;
+            if pollfds[i].fd < 0 {
+                continue;
+            }
+            match &entries[i] {
+                None => {
+                    pollfds[i].revents = poll::POLLNVAL;
+                    total += 1;
+                }
+                Some(entry) => {
+                    let (rev, kbd, pipe_sub) =
+                        fd_poll_revents(entry, pollfds[i].events);
+                    if rev != 0 {
+                        pollfds[i].revents = rev;
+                        total += 1;
+                    }
+                    if kbd {
+                        want_kbd = true;
+                    }
+                    if let Some(sub) = pipe_sub {
+                        if pipe_count < poll::MAX_POLL_FDS {
+                            pipe_subs[pipe_count] = sub;
+                            pipe_count += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        if total > 0 {
+            return total as u64;
+        }
+
+        if let Some(d) = deadline {
+            if scheduler::current_ticks() >= d {
+                return 0;
+            }
+        }
+
+        if scheduler::pending_interrupting().is_some() {
+            scheduler::note_interrupted_syscall(syscall_number, false);
+            return abi::errno(abi::EINTR);
+        }
+
+        let pipe_snap: [(usize, PipeDirection); poll::MAX_POLL_FDS] =
+            core::array::from_fn(|i| if i < pipe_count { pipe_subs[i] } else { (0, PipeDirection::Read) });
+        let pc = pipe_count;
+        let kb = want_kbd;
+
+        let _ = scheduler::block_on_poll(
+            deadline,
+            kb,
+            &pipe_snap[..pc],
+            move || {
+                if kb && ps2::cooked_available() {
+                    return true;
+                }
+                false
+            },
+        );
+    }
+}
+
+fn sys_poll(fds: u64, nfds: u64, timeout: u64) -> u64 {
+    if nfds > poll::MAX_POLL_FDS as u64 {
+        return abi::errno(abi::EINVAL);
+    }
+    let nfds = nfds as usize;
+    let fds_size = nfds * size_of::<poll::PollFd>();
+    if fds_size > 0 {
+        if !scheduler::current_user_readable(fds as usize, fds_size) {
+            return abi::errno(abi::EFAULT);
+        }
+        if !scheduler::current_user_writable(fds as usize, fds_size) {
+            return abi::errno(abi::EFAULT);
+        }
+    }
+    let timeout_ms = timeout as i32;
+    let deadline = if timeout_ms < 0 {
+        None
+    } else {
+        let ms = timeout_ms as u64;
+        let ticks = poll::ms_to_ticks(ms, 100);
+        Some(scheduler::current_ticks() + ticks)
+    };
+    let mut pollfds = [poll::PollFd { fd: -1, events: 0, revents: 0 }; poll::MAX_POLL_FDS];
+    let mut entries: [Option<FdEntry>; poll::MAX_POLL_FDS] = core::array::from_fn(|_| None);
+    if nfds > 0 {
+        let src = unsafe { core::slice::from_raw_parts(fds as *const poll::PollFd, nfds) };
+        pollfds[..nfds].copy_from_slice(src);
+    }
+    for i in 0..nfds {
+        if pollfds[i].fd >= 0 {
+            entries[i] = scheduler::current_fd_entry(pollfds[i].fd as u32).ok();
+        }
+    }
+    let result = do_poll(&mut pollfds[..nfds], &entries[..nfds], deadline, abi::SYS_POLL);
+    if nfds > 0 {
+        let dst = unsafe { core::slice::from_raw_parts_mut(fds as *mut poll::PollFd, nfds) };
+        for i in 0..nfds {
+            dst[i].revents = pollfds[i].revents;
+        }
+    }
+    result
+}
+
+fn sys_ppoll(
+    _frame: &SyscallFrame,
+    fds: u64,
+    nfds: u64,
+    ts_ptr: u64,
+    sigmask_ptr: u64,
+    sigsetsize: u64,
+) -> u64 {
+    if nfds > poll::MAX_POLL_FDS as u64 {
+        return abi::errno(abi::EINVAL);
+    }
+    let nfds = nfds as usize;
+    let fds_size = nfds * size_of::<poll::PollFd>();
+    if fds_size > 0 {
+        if !scheduler::current_user_readable(fds as usize, fds_size) {
+            return abi::errno(abi::EFAULT);
+        }
+        if !scheduler::current_user_writable(fds as usize, fds_size) {
+            return abi::errno(abi::EFAULT);
+        }
+    }
+    let deadline = if ts_ptr == 0 {
+        None
+    } else {
+        if !scheduler::current_user_readable(ts_ptr as usize, size_of::<poll::TimeSpec>()) {
+            return abi::errno(abi::EFAULT);
+        }
+        let ts = unsafe { core::ptr::read_unaligned(ts_ptr as *const poll::TimeSpec) };
+        match poll::timespec_to_ms(&ts) {
+            None => return abi::errno(abi::EINVAL),
+            Some(ms) => {
+                let ticks = poll::ms_to_ticks(ms as u64, 100);
+                Some(scheduler::current_ticks() + ticks)
+            }
+        }
+    };
+    let saved = install_poll_sigmask(sigmask_ptr, sigsetsize);
+    let mut pollfds = [poll::PollFd { fd: -1, events: 0, revents: 0 }; poll::MAX_POLL_FDS];
+    let mut entries: [Option<FdEntry>; poll::MAX_POLL_FDS] = core::array::from_fn(|_| None);
+    if nfds > 0 {
+        let src = unsafe { core::slice::from_raw_parts(fds as *const poll::PollFd, nfds) };
+        pollfds[..nfds].copy_from_slice(src);
+    }
+    for i in 0..nfds {
+        if pollfds[i].fd >= 0 {
+            entries[i] = scheduler::current_fd_entry(pollfds[i].fd as u32).ok();
+        }
+    }
+    let result = do_poll(&mut pollfds[..nfds], &entries[..nfds], deadline, abi::SYS_PPOLL);
+    restore_poll_sigmask(saved);
+    if nfds > 0 && result != abi::errno(abi::EINTR) {
+        let dst = unsafe { core::slice::from_raw_parts_mut(fds as *mut poll::PollFd, nfds) };
+        for i in 0..nfds {
+            dst[i].revents = pollfds[i].revents;
+        }
+    }
+    result
+}
+
+fn select_fds_to_pollfds(
+    nfds: u32,
+    readfds: u64,
+    writefds: u64,
+    exceptfds: u64,
+    pollfds: &mut [poll::PollFd],
+    entries: &mut [Option<FdEntry>],
+) -> Result<usize, u64> {
+    let mut count = 0;
+    for fd in 0..nfds {
+        let mut events: i16 = 0;
+        if readfds != 0 {
+            let set = unsafe { core::ptr::read_unaligned(readfds as *const poll::FdSet) };
+            if poll::fdset_isset(set, fd) {
+                events |= poll::POLLIN | poll::POLLRDNORM;
+            }
+        }
+        if writefds != 0 {
+            let set = unsafe { core::ptr::read_unaligned(writefds as *const poll::FdSet) };
+            if poll::fdset_isset(set, fd) {
+                events |= poll::POLLOUT | poll::POLLWRNORM;
+            }
+        }
+        if exceptfds != 0 {
+            let set = unsafe { core::ptr::read_unaligned(exceptfds as *const poll::FdSet) };
+            if poll::fdset_isset(set, fd) {
+                events |= poll::POLLPRI;
+            }
+        }
+        if events != 0 {
+            if count >= poll::MAX_POLL_FDS {
+                return Err(abi::errno(abi::EINVAL));
+            }
+            let entry = match scheduler::current_fd_entry(fd) {
+                Ok(e) => e,
+                Err(_) => return Err(abi::errno(abi::EBADF)),
+            };
+            pollfds[count] = poll::PollFd { fd: fd as i32, events, revents: 0 };
+            entries[count] = Some(entry);
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+fn write_select_results(
+    pollfds: &[poll::PollFd],
+    nfds: u32,
+    readfds: u64,
+    writefds: u64,
+    exceptfds: u64,
+) -> i32 {
+    let mut rd: poll::FdSet = 0;
+    let mut wr: poll::FdSet = 0;
+    let mut ex: poll::FdSet = 0;
+    let mut total = 0i32;
+    for pfd in pollfds {
+        if pfd.fd < 0 || pfd.fd as u32 >= nfds {
+            continue;
+        }
+        let fd = pfd.fd as u32;
+        if pfd.revents & poll::READ_EVENTS != 0 {
+            poll::fdset_set(&mut rd, fd);
+            total += 1;
+        }
+        if pfd.revents & poll::WRITE_EVENTS != 0 {
+            poll::fdset_set(&mut wr, fd);
+            total += 1;
+        }
+        if pfd.revents & poll::EXCEPT_EVENTS != 0 {
+            poll::fdset_set(&mut ex, fd);
+            total += 1;
+        }
+    }
+    if readfds != 0 {
+        unsafe { core::ptr::write_unaligned(readfds as *mut poll::FdSet, rd) };
+    }
+    if writefds != 0 {
+        unsafe { core::ptr::write_unaligned(writefds as *mut poll::FdSet, wr) };
+    }
+    if exceptfds != 0 {
+        unsafe { core::ptr::write_unaligned(exceptfds as *mut poll::FdSet, ex) };
+    }
+    total
+}
+
+fn do_select(
+    nfds: u32,
+    readfds: u64,
+    writefds: u64,
+    exceptfds: u64,
+    deadline: Option<u64>,
+    syscall_number: u64,
+) -> u64 {
+    let mut pollfds = [poll::PollFd { fd: -1, events: 0, revents: 0 }; poll::MAX_POLL_FDS];
+    let mut entries: [Option<FdEntry>; poll::MAX_POLL_FDS] = core::array::from_fn(|_| None);
+    let count = match select_fds_to_pollfds(
+        nfds, readfds, writefds, exceptfds, &mut pollfds, &mut entries,
+    ) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let result = do_poll(&mut pollfds[..count], &entries[..count], deadline, syscall_number);
+    if result == abi::errno(abi::EINTR) {
+        return result;
+    }
+    if result > 0 {
+        let total = write_select_results(&pollfds[..count], nfds, readfds, writefds, exceptfds);
+        return total as u64;
+    }
+    if readfds != 0 {
+        unsafe { core::ptr::write_unaligned(readfds as *mut poll::FdSet, 0u64) };
+    }
+    if writefds != 0 {
+        unsafe { core::ptr::write_unaligned(writefds as *mut poll::FdSet, 0u64) };
+    }
+    if exceptfds != 0 {
+        unsafe { core::ptr::write_unaligned(exceptfds as *mut poll::FdSet, 0u64) };
+    }
+    0
+}
+
+fn sys_select(nfds: u64, readfds: u64, writefds: u64, exceptfds: u64, timeout: u64) -> u64 {
+    if nfds > 64 {
+        return abi::errno(abi::EINVAL);
+    }
+    let nfds32 = nfds as u32;
+    let fdset_size = poll::fdset_bytes(nfds32);
+    if readfds != 0 && !scheduler::current_user_readable(readfds as usize, fdset_size) {
+        return abi::errno(abi::EFAULT);
+    }
+    if writefds != 0 && !scheduler::current_user_readable(writefds as usize, fdset_size) {
+        return abi::errno(abi::EFAULT);
+    }
+    if exceptfds != 0 && !scheduler::current_user_readable(exceptfds as usize, fdset_size) {
+        return abi::errno(abi::EFAULT);
+    }
+    if readfds != 0 && !scheduler::current_user_writable(readfds as usize, fdset_size) {
+        return abi::errno(abi::EFAULT);
+    }
+    if writefds != 0 && !scheduler::current_user_writable(writefds as usize, fdset_size) {
+        return abi::errno(abi::EFAULT);
+    }
+    if exceptfds != 0 && !scheduler::current_user_writable(exceptfds as usize, fdset_size) {
+        return abi::errno(abi::EFAULT);
+    }
+    let deadline = if timeout == 0 {
+        None
+    } else {
+        if !scheduler::current_user_readable(timeout as usize, size_of::<poll::TimeVal>()) {
+            return abi::errno(abi::EFAULT);
+        }
+        let tv = unsafe { core::ptr::read_unaligned(timeout as *const poll::TimeVal) };
+        match poll::timeval_to_ms(&tv) {
+            None => return abi::errno(abi::EINVAL),
+            Some(ms) => {
+                let ticks = poll::ms_to_ticks(ms as u64, 100);
+                Some(scheduler::current_ticks() + ticks)
+            }
+        }
+    };
+    do_select(nfds32, readfds, writefds, exceptfds, deadline, abi::SYS_SELECT)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Pselect6Data {
+    ss: u64,
+    ss_len: u64,
+}
+
+fn sys_pselect6(
+    _frame: &SyscallFrame,
+    nfds: u64,
+    readfds: u64,
+    writefds: u64,
+    exceptfds: u64,
+    timeout: u64,
+    sigdata: u64,
+) -> u64 {
+    if nfds > 64 {
+        return abi::errno(abi::EINVAL);
+    }
+    let nfds32 = nfds as u32;
+    let fdset_size = poll::fdset_bytes(nfds32);
+    if readfds != 0 && !scheduler::current_user_readable(readfds as usize, fdset_size) {
+        return abi::errno(abi::EFAULT);
+    }
+    if writefds != 0 && !scheduler::current_user_readable(writefds as usize, fdset_size) {
+        return abi::errno(abi::EFAULT);
+    }
+    if exceptfds != 0 && !scheduler::current_user_readable(exceptfds as usize, fdset_size) {
+        return abi::errno(abi::EFAULT);
+    }
+    if readfds != 0 && !scheduler::current_user_writable(readfds as usize, fdset_size) {
+        return abi::errno(abi::EFAULT);
+    }
+    if writefds != 0 && !scheduler::current_user_writable(writefds as usize, fdset_size) {
+        return abi::errno(abi::EFAULT);
+    }
+    if exceptfds != 0 && !scheduler::current_user_writable(exceptfds as usize, fdset_size) {
+        return abi::errno(abi::EFAULT);
+    }
+    let deadline = if timeout == 0 {
+        None
+    } else {
+        if !scheduler::current_user_readable(timeout as usize, size_of::<poll::TimeSpec>()) {
+            return abi::errno(abi::EFAULT);
+        }
+        let ts = unsafe { core::ptr::read_unaligned(timeout as *const poll::TimeSpec) };
+        match poll::timespec_to_ms(&ts) {
+            None => return abi::errno(abi::EINVAL),
+            Some(ms) => {
+                let ticks = poll::ms_to_ticks(ms as u64, 100);
+                Some(scheduler::current_ticks() + ticks)
+            }
+        }
+    };
+    let (sigmask_ptr, sigsetsize) = if sigdata != 0 {
+        if !scheduler::current_user_readable(sigdata as usize, size_of::<Pselect6Data>()) {
+            return abi::errno(abi::EFAULT);
+        }
+        let d = unsafe { core::ptr::read_unaligned(sigdata as *const Pselect6Data) };
+        (d.ss, d.ss_len)
+    } else {
+        (0, 0)
+    };
+    let saved = install_poll_sigmask(sigmask_ptr, sigsetsize);
+    let result = do_select(nfds32, readfds, writefds, exceptfds, deadline, abi::SYS_PSELECT6);
+    restore_poll_sigmask(saved);
+    result
 }

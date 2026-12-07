@@ -113,6 +113,13 @@ pub struct TtyInputAction {
     pub wake: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CookedOutcome {
+    Data(usize),
+    Eof,
+    Empty,
+}
+
 pub const LINE_CAPACITY: usize = 256;
 pub const COOKED_CAPACITY: usize = 4096;
 pub const ECHO_CAPACITY: usize = 768;
@@ -179,25 +186,33 @@ impl TtyState {
     }
 
     pub fn cooked_read(&mut self, buf: &mut [u8]) -> usize {
-        if self.cooked_len == 0 || buf.is_empty() {
-            return 0;
-        }
-        let lflag = self.termios.c_lflag;
-        if lflag & ICANON != 0 {
-            self.canonical_read(buf)
-        } else {
-            self.raw_read(buf)
+        match self.cooked_read_outcome(buf) {
+            CookedOutcome::Data(n) => n,
+            CookedOutcome::Eof | CookedOutcome::Empty => 0,
         }
     }
 
-    fn canonical_read(&mut self, buf: &mut [u8]) -> usize {
+    pub fn cooked_read_outcome(&mut self, buf: &mut [u8]) -> CookedOutcome {
+        if self.cooked_len == 0 || buf.is_empty() {
+            return CookedOutcome::Empty;
+        }
+        let lflag = self.termios.c_lflag;
+        if lflag & ICANON != 0 {
+            self.canonical_read_outcome(buf)
+        } else {
+            let n = self.raw_read(buf);
+            if n == 0 { CookedOutcome::Empty } else { CookedOutcome::Data(n) }
+        }
+    }
+
+    fn canonical_read_outcome(&mut self, buf: &mut [u8]) -> CookedOutcome {
         let mut count = 0;
         while count < buf.len() && self.cooked_len > 0 {
             let byte = self.cooked[self.cooked_head];
             self.cooked_head = (self.cooked_head + 1) % COOKED_CAPACITY;
             self.cooked_len -= 1;
             if byte == 0xFF {
-                break;
+                return if count == 0 { CookedOutcome::Eof } else { CookedOutcome::Data(count) };
             }
             buf[count] = byte;
             count += 1;
@@ -205,7 +220,11 @@ impl TtyState {
                 break;
             }
         }
-        count
+        if count == buf.len() && self.cooked_len > 0 && self.cooked[self.cooked_head] == 0xFF {
+            self.cooked_head = (self.cooked_head + 1) % COOKED_CAPACITY;
+            self.cooked_len -= 1;
+        }
+        if count == 0 { CookedOutcome::Empty } else { CookedOutcome::Data(count) }
     }
 
     fn raw_read(&mut self, buf: &mut [u8]) -> usize {

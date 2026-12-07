@@ -8,9 +8,10 @@ use hosttest::syscall_abi::{
     O_RDWR, O_SYNC, O_TRUNC, O_WRONLY, SIGSET_SIZE, SYS_BRK, SYS_CLOSE, SYS_DUP, SYS_DUP2,
     SYS_DUP3, SYS_EXECVE, SYS_EXIT, SYS_FCNTL, SYS_FORK, SYS_FTRUNCATE, SYS_GETPID,
     SYS_GETPGID, SYS_GETSID, SYS_IOCTL, SYS_KILL, SYS_LSEEK, SYS_MKDIR, SYS_MMAP,
-    SYS_MPROTECT, SYS_MUNMAP, SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RENAME, SYS_RMDIR,
-    SYS_RT_SIGACTION, SYS_RT_SIGPROCMASK, SYS_RT_SIGRETURN, SYS_SETPGID, SYS_SETSID, SYS_STAT,
-    SYS_SYNC, SYS_TRUNCATE, SYS_UNLINK, SYS_WAITPID, SYS_WRITE,
+    SYS_MPROTECT, SYS_MUNMAP, SYS_OPEN, SYS_PIPE, SYS_POLL, SYS_PPOLL, SYS_PSELECT6, SYS_READ,
+    SYS_RENAME, SYS_RMDIR, SYS_RT_SIGACTION, SYS_RT_SIGPROCMASK, SYS_RT_SIGRETURN, SYS_SELECT,
+    SYS_SETPGID, SYS_SETSID, SYS_STAT, SYS_SYNC, SYS_TRUNCATE, SYS_UNLINK, SYS_WAITPID,
+    SYS_WRITE,
 };
 
 #[test]
@@ -51,6 +52,10 @@ fn classifies_linux_syscall_numbers() {
     assert_eq!(classify(SYS_GETPGID), Some(Syscall::GetPgid));
     assert_eq!(classify(SYS_SETSID), Some(Syscall::SetSid));
     assert_eq!(classify(SYS_GETSID), Some(Syscall::GetSid));
+    assert_eq!(classify(SYS_POLL), Some(Syscall::Poll));
+    assert_eq!(classify(SYS_SELECT), Some(Syscall::Select));
+    assert_eq!(classify(SYS_PPOLL), Some(Syscall::Ppoll));
+    assert_eq!(classify(SYS_PSELECT6), Some(Syscall::Pselect6));
 }
 
 #[test]
@@ -166,6 +171,14 @@ fn process_group_syscall_numbers() {
     assert_eq!(SYS_GETPGID, 121);
     assert_eq!(SYS_SETSID, 112);
     assert_eq!(SYS_GETSID, 124);
+}
+
+#[test]
+fn poll_select_syscall_numbers() {
+    assert_eq!(SYS_POLL, 7);
+    assert_eq!(SYS_SELECT, 23);
+    assert_eq!(SYS_PPOLL, 271);
+    assert_eq!(SYS_PSELECT6, 270);
 }
 
 #[test]

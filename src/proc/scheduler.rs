@@ -123,6 +123,7 @@ struct Scheduler {
     pipe_waiters: [PipeWaiters; MAX_PIPES],
     ticks_remaining: u32,
     timeslice_ticks: u32,
+    ticks: u64,
     foreground_pgid: Pid,
 }
 
@@ -144,6 +145,7 @@ impl Scheduler {
             pipe_waiters: core::array::from_fn(|_| PipeWaiters::new()),
             ticks_remaining: timeslice_ticks,
             timeslice_ticks,
+            ticks: 0,
             foreground_pgid: INIT_PID,
         }
     }
@@ -267,6 +269,7 @@ impl Scheduler {
         if let Some(process) = self.process_mut(pid) {
             process.state = ProcessState::Ready;
             process.waiting_for = None;
+            process.wake_at = None;
             process.signals.interrupted = true;
         }
         let _ = self.ready.push(pid);
@@ -978,11 +981,12 @@ fn plan_delivery() -> Option<DeliveryPlan> {
         if !action.is_caught() || signals.depth >= MAX_SIGNAL_DEPTH {
             return Some(DeliveryPlan::Fatal(signal));
         }
+        let frame_mask = signals.saved_sigmask.take().unwrap_or(signals.blocked);
         Some(DeliveryPlan::Handler(HandlerPlan {
             pid,
             signal,
             action,
-            blocked: signals.blocked,
+            blocked: frame_mask,
             info: signals.pending_info[signal.index()],
             interrupted,
         }))
@@ -1565,6 +1569,29 @@ pub fn on_timer_tick() {
         let mut guard = SCHEDULER.lock();
         match guard.as_mut() {
             Some(scheduler) => {
+                scheduler.ticks = scheduler.ticks.saturating_add(1);
+                let now = scheduler.ticks;
+                let mut to_wake = [None::<Pid>; MAX_PROCESSES];
+                let mut wake_count = 0;
+                for process in scheduler.processes.iter().flatten() {
+                    if process.state == ProcessState::Blocked {
+                        if let Some(deadline) = process.wake_at {
+                            if now >= deadline && wake_count < MAX_PROCESSES {
+                                to_wake[wake_count] = Some(process.pid);
+                                wake_count += 1;
+                            }
+                        }
+                    }
+                }
+                for pid in to_wake.iter().take(wake_count).flatten() {
+                    if let Some(process) = scheduler.process_mut(*pid) {
+                        if process.state == ProcessState::Blocked {
+                            process.state = ProcessState::Ready;
+                            process.wake_at = None;
+                            let _ = scheduler.ready.push(*pid);
+                        }
+                    }
+                }
                 scheduler.ticks_remaining = scheduler.ticks_remaining.saturating_sub(1);
                 if scheduler.ticks_remaining == 0 {
                     scheduler.ticks_remaining = scheduler.timeslice_ticks;
@@ -1581,7 +1608,17 @@ pub fn on_timer_tick() {
     }
 }
 
-pub fn block_on_keyboard() -> Result<(), SchedulerError> {
+pub fn current_ticks() -> u64 {
+    cpu::without_interrupts(|| {
+        let guard = SCHEDULER.lock();
+        guard.as_ref().map(|s| s.ticks).unwrap_or(0)
+    })
+}
+
+pub fn block_on_keyboard<F>(ready: F) -> Result<(), SchedulerError>
+where
+    F: FnOnce() -> bool,
+{
     let flags = cpu::read_rflags();
     cpu::disable_interrupts();
     let (result, wait) = {
@@ -1589,9 +1626,9 @@ pub fn block_on_keyboard() -> Result<(), SchedulerError> {
         match guard.as_mut() {
             Some(scheduler) => match scheduler.current {
                 Some(pid) => {
-                    if scheduler.interrupting_signal(pid).is_some() {
-                        // Do not sleep; the caller retries the keyboard and
-                        // reports `EINTR` if nothing arrived.
+                    if ready() {
+                        (Ok(()), false)
+                    } else if scheduler.interrupting_signal(pid).is_some() {
                         (Ok(()), false)
                     } else {
                         match scheduler.keyboard_waiters.push(pid) {
@@ -1625,22 +1662,119 @@ pub fn block_on_keyboard() -> Result<(), SchedulerError> {
 }
 
 pub fn wake_keyboard_waiter() {
-    let mut guard = SCHEDULER.lock();
-    let Some(scheduler) = guard.as_mut() else {
-        return;
-    };
-    loop {
-        let Some(pid) = scheduler.keyboard_waiters.pop() else {
+    cpu::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let Some(scheduler) = guard.as_mut() else {
             return;
         };
-        if let Some(process) = scheduler.process_mut(pid) {
-            if process.state == ProcessState::Blocked {
-                process.state = ProcessState::Ready;
-                let _ = scheduler.ready.push_front(pid);
-                return;
+        let mut woken = [None; MAX_PROCESSES];
+        let mut count = 0;
+        while let Some(pid) = scheduler.keyboard_waiters.pop() {
+            if count < MAX_PROCESSES {
+                woken[count] = Some(pid);
+                count += 1;
+            }
+        }
+        for pid in woken.iter().take(count).flatten() {
+            if let Some(process) = scheduler.process_mut(*pid) {
+                if process.state == ProcessState::Blocked {
+                    process.state = ProcessState::Ready;
+                    let _ = scheduler.ready.push(*pid);
+                }
+            }
+        }
+    });
+}
+
+pub fn block_on_poll<F>(
+    deadline_ticks: Option<u64>,
+    want_keyboard: bool,
+    pipes: &[(usize, PipeDirection)],
+    ready: F,
+) -> Result<(), SchedulerError>
+where
+    F: FnOnce() -> bool,
+{
+    let flags = cpu::read_rflags();
+    cpu::disable_interrupts();
+    let (wait, pid) = {
+        let mut guard = SCHEDULER.lock();
+        let scheduler = match guard.as_mut() {
+            Some(s) => s,
+            None => {
+                cpu::restore_rflags(flags);
+                return Err(SchedulerError::NotInitialized);
+            }
+        };
+        let pid = match scheduler.current {
+            Some(p) => p,
+            None => {
+                cpu::restore_rflags(flags);
+                return Err(SchedulerError::NoCurrentProcess);
+            }
+        };
+        let deadline_passed = deadline_ticks.map(|d| scheduler.ticks >= d).unwrap_or(false);
+        if ready() || deadline_passed || scheduler.interrupting_signal(pid).is_some() {
+            (false, pid)
+        } else {
+            if want_keyboard {
+                let _ = scheduler.keyboard_waiters.push(pid);
+            }
+            for &(id, dir) in pipes {
+                let _ = scheduler.register_pipe_waiter(id, dir, pid);
+            }
+            if let Some(process) = scheduler.process_mut(pid) {
+                process.wake_at = deadline_ticks;
+                process.state = ProcessState::Blocked;
+            }
+            (true, pid)
+        }
+    };
+    if wait {
+        schedule();
+    }
+    {
+        let mut guard = SCHEDULER.lock();
+        if let Some(scheduler) = guard.as_mut() {
+            scheduler.keyboard_waiters.remove(pid);
+            for &(id, dir) in pipes {
+                if let Some(slot) = scheduler.pipe_waiters.get_mut(id) {
+                    match dir {
+                        PipeDirection::Read => { slot.readers.remove(pid); }
+                        PipeDirection::Write => { slot.writers.remove(pid); }
+                    }
+                }
+            }
+            if let Some(process) = scheduler.process_mut(pid) {
+                process.wake_at = None;
             }
         }
     }
+    cpu::restore_rflags(flags);
+    Ok(())
+}
+
+pub fn set_saved_sigmask(mask: SigSet) {
+    cpu::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        if let Some(scheduler) = guard.as_mut() {
+            if let Some(pid) = scheduler.current {
+                if let Some(process) = scheduler.process_mut(pid) {
+                    process.signals.saved_sigmask = Some(mask);
+                }
+            }
+        }
+    });
+}
+
+pub fn take_saved_sigmask() -> Option<SigSet> {
+    cpu::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let scheduler = guard.as_mut()?;
+        let pid = scheduler.current?;
+        let process = scheduler.process_mut(pid)?;
+        process.signals.saved_sigmask.take()
+    })
 }
 
 pub fn exit_current(code: i32) -> ! {

@@ -8,6 +8,8 @@ pub mod fd;
 pub mod mbr;
 #[path = "../../src/fs/pipe.rs"]
 pub mod pipe;
+#[path = "../../src/fs/poll.rs"]
+pub mod poll;
 pub mod ramdisk;
 #[path = "../../src/fs/vfs.rs"]
 pub mod vfs;
