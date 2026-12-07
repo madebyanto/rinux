@@ -40,6 +40,10 @@ pub const SYS_SETSID: u64 = 112;
 pub const SYS_GETSID: u64 = 124;
 pub const SYS_PSELECT6: u64 = 270;
 pub const SYS_PPOLL: u64 = 271;
+pub const SYS_MOUNT: u64 = 165;
+pub const SYS_UMOUNT2: u64 = 166;
+
+pub const MNT_DETACH: u64 = 2;
 
 pub const EPERM: i64 = 1;
 pub const ENOENT: i64 = 2;
@@ -56,6 +60,8 @@ pub const EACCES: i64 = 13;
 pub const EFAULT: i64 = 14;
 pub const EBUSY: i64 = 16;
 pub const EEXIST: i64 = 17;
+pub const EXDEV: i64 = 18;
+pub const ENODEV: i64 = 19;
 pub const ENOTDIR: i64 = 20;
 pub const EISDIR: i64 = 21;
 pub const EINVAL: i64 = 22;
@@ -164,6 +170,8 @@ pub enum Syscall {
     Select,
     Ppoll,
     Pselect6,
+    Mount,
+    Umount2,
 }
 
 pub fn classify(number: u64) -> Option<Syscall> {
@@ -208,6 +216,8 @@ pub fn classify(number: u64) -> Option<Syscall> {
         SYS_SELECT => Some(Syscall::Select),
         SYS_PPOLL => Some(Syscall::Ppoll),
         SYS_PSELECT6 => Some(Syscall::Pselect6),
+        SYS_MOUNT => Some(Syscall::Mount),
+        SYS_UMOUNT2 => Some(Syscall::Umount2),
         _ => None,
     }
 }

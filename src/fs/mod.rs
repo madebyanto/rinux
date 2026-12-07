@@ -5,6 +5,7 @@ pub mod fd;
 pub mod mbr;
 pub mod pipe;
 pub mod poll;
+pub mod mount;
 pub mod vfs;
 
 use crate::drivers::ata;
@@ -251,4 +252,24 @@ pub fn seek(file: &mut File, offset: i64, whence: u8) -> Result<u64, VfsError> {
     let mut guard = VFS.lock();
     let vfs = guard.as_mut().ok_or(VfsError::NotMounted)?;
     vfs.seek(file, offset, whence)
+}
+
+pub fn mount_fs(path: &str, fs: Box<dyn vfs::FileSystem>) -> Result<(), VfsError> {
+    let mut guard = VFS.lock();
+    let vfs = guard.as_mut().ok_or(VfsError::NotMounted)?;
+    vfs.add_mount(path, fs).map(|_| ())
+}
+
+pub fn umount(path: &str) -> Result<(), VfsError> {
+    let mut guard = VFS.lock();
+    let vfs = guard.as_mut().ok_or(VfsError::NotMounted)?;
+    vfs.remove_mount(path)
+}
+
+pub fn is_mount_point(path: &str) -> bool {
+    let guard = VFS.lock();
+    guard
+        .as_ref()
+        .map(|vfs| vfs.is_mount_point(path))
+        .unwrap_or(false)
 }

@@ -11,5 +11,7 @@ pub mod pipe;
 #[path = "../../src/fs/poll.rs"]
 pub mod poll;
 pub mod ramdisk;
+#[path = "../../src/fs/mount.rs"]
+pub mod mount;
 #[path = "../../src/fs/vfs.rs"]
 pub mod vfs;

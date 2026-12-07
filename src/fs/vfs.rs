@@ -1,10 +1,10 @@
+use super::mount::{self, MountId, MountTable, MountTableError};
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 
 pub type NodeId = u32;
 
-/// `open` access mode and flag bits (Linux x86-64 values).
 pub const O_RDONLY: u32 = 0o0;
 pub const O_WRONLY: u32 = 0o1;
 pub const O_RDWR: u32 = 0o2;
@@ -108,13 +108,12 @@ pub enum VfsError {
     ReadOnly,
     NoSpace,
     FileTooLarge,
+    CrossDevice,
 }
 
 pub trait FileSystem: Send {
     fn open(&mut self, path: &str) -> Result<NodeId, VfsError>;
 
-    /// Resolve `path`, optionally creating the final component. Filesystems
-    /// that cannot create files keep the default `open` behaviour.
     fn open_with_flags(
         &mut self,
         path: &str,
@@ -125,27 +124,21 @@ pub trait FileSystem: Send {
         self.open(path)
     }
 
-    /// Create a directory at `path`.
     fn mkdir(&mut self, path: &str, mode: u16) -> Result<NodeId, VfsError> {
         let _ = (path, mode);
         Err(VfsError::Unsupported)
     }
 
-    /// Remove an empty directory at `path`.
     fn rmdir(&mut self, path: &str) -> Result<(), VfsError> {
         let _ = path;
         Err(VfsError::Unsupported)
     }
 
-    /// Remove a non-directory entry. `still_open` defers freeing the inode when
-    /// the last link disappears while a descriptor is still using it.
     fn unlink(&mut self, path: &str, still_open: bool) -> Result<NodeId, VfsError> {
         let _ = (path, still_open);
         Err(VfsError::Unsupported)
     }
 
-    /// Move `old_path` to `new_path`, replacing a destination entry when
-    /// POSIX allows it.
     fn rename(
         &mut self,
         old_path: &str,
@@ -156,7 +149,6 @@ pub trait FileSystem: Send {
         Err(VfsError::Unsupported)
     }
 
-    /// Free an inode whose link count reached zero while still open.
     fn release_unlinked(&mut self, node: NodeId) -> Result<(), VfsError> {
         let _ = node;
         Ok(())
@@ -177,30 +169,62 @@ pub trait FileSystem: Send {
     }
 }
 
+fn from_mte(e: MountTableError) -> VfsError {
+    match e {
+        MountTableError::AlreadyMounted | MountTableError::Root => VfsError::Busy,
+        MountTableError::NotMounted => VfsError::NotMounted,
+        MountTableError::Busy => VfsError::Busy,
+        MountTableError::InvalidPath => VfsError::InvalidPath,
+        MountTableError::TooManyMounts => VfsError::NoSpace,
+    }
+}
+
 pub struct Vfs {
-    root: Box<dyn FileSystem>,
-    /// Number of live descriptors per inode. `fork` duplicates every entry, so
-    /// one inode can be open through several processes at once.
+    mount_table: MountTable,
+    filesystems: BTreeMap<MountId, Box<dyn FileSystem>>,
     open_nodes: BTreeMap<NodeId, u32>,
 }
 
 impl Vfs {
     pub fn new(root: Box<dyn FileSystem>) -> Self {
+        let mut filesystems = BTreeMap::new();
+        filesystems.insert(mount::ROOT_MOUNT, root);
         Self {
-            root,
+            mount_table: MountTable::with_root(),
+            filesystems,
             open_nodes: BTreeMap::new(),
         }
     }
 
-    /// Record one more open descriptor for `node`; used by `open`, `dup` and
-    /// `fork`.
+    pub fn add_mount(&mut self, path: &str, fs: Box<dyn FileSystem>) -> Result<MountId, VfsError> {
+        let id = self.mount_table.add(path).map_err(from_mte)?;
+        self.filesystems.insert(id, fs);
+        Ok(id)
+    }
+
+    pub fn remove_mount(&mut self, path: &str) -> Result<(), VfsError> {
+        let id = self.mount_table.id_for(path).map_err(from_mte)?;
+        let busy = self
+            .open_nodes
+            .keys()
+            .any(|&node| mount::decode_node(node).0 == id);
+        if busy {
+            return Err(VfsError::Busy);
+        }
+        self.mount_table.remove(path).map_err(from_mte)?;
+        self.filesystems.remove(&id);
+        Ok(())
+    }
+
+    pub fn is_mount_point(&self, path: &str) -> bool {
+        self.mount_table.is_mount_point(path)
+    }
+
     pub fn retain(&mut self, node: NodeId) {
         let count = self.open_nodes.entry(node).or_insert(0);
         *count = count.saturating_add(1);
     }
 
-    /// Release one descriptor. The final close of an unlinked inode finishes
-    /// the deletion that `unlink`/`rename` deferred.
     pub fn close(&mut self, node: NodeId) -> Result<(), VfsError> {
         let remaining = match self.open_nodes.get_mut(&node) {
             Some(count) => {
@@ -211,7 +235,10 @@ impl Vfs {
         };
         if remaining == 0 {
             self.open_nodes.remove(&node);
-            self.root.release_unlinked(node)?;
+            let (mount_id, local) = mount::decode_node(node);
+            if let Some(fs) = self.filesystems.get_mut(&mount_id) {
+                fs.release_unlinked(local)?;
+            }
         }
         Ok(())
     }
@@ -220,37 +247,16 @@ impl Vfs {
         self.open_nodes.get(&node).copied().unwrap_or(0)
     }
 
-    pub fn mkdir(&mut self, path: &str, mode: u16) -> Result<NodeId, VfsError> {
-        self.root.mkdir(path, mode)
-    }
-
-    pub fn rmdir(&mut self, path: &str) -> Result<(), VfsError> {
-        self.root.rmdir(path)
-    }
-
-    pub fn unlink(&mut self, path: &str) -> Result<NodeId, VfsError> {
-        let node = self.root.open(path)?;
-        let still_open = self.open_count(node) > 0;
-        self.root.unlink(path, still_open)
-    }
-
-    pub fn rename(&mut self, old_path: &str, new_path: &str) -> Result<(), VfsError> {
-        let target_open = match self.root.open(new_path) {
-            Ok(node) => self.open_count(node) > 0,
-            Err(VfsError::NotFound) => false,
-            Err(error) => return Err(error),
-        };
-        self.root.rename(old_path, new_path, target_open)
-    }
-
-    pub fn root_node(&mut self) -> Result<NodeId, VfsError> {
-        self.root.open("/")
-    }
-
     pub fn open(&mut self, path: &str) -> Result<File, VfsError> {
-        let node = self.root.open(path)?;
-        self.retain(node);
-        Ok(File::new(node))
+        let (mount_id, rel) = self.mount_table.resolve(path).ok_or(VfsError::NotMounted)?;
+        let local = self
+            .filesystems
+            .get_mut(&mount_id)
+            .ok_or(VfsError::NotMounted)?
+            .open(&rel)?;
+        let global = mount::encode_node(mount_id, local).map_err(|_| VfsError::Unsupported)?;
+        self.retain(global);
+        Ok(File::new(global))
     }
 
     pub fn open_with_flags(
@@ -259,19 +265,48 @@ impl Vfs {
         flags: u32,
         mode: u16,
     ) -> Result<File, VfsError> {
-        let node = self.root.open_with_flags(path, flags, mode)?;
-        self.retain(node);
-        Ok(File::with_flags(node, flags))
+        let (mount_id, rel) = self.mount_table.resolve(path).ok_or(VfsError::NotMounted)?;
+        let local = self
+            .filesystems
+            .get_mut(&mount_id)
+            .ok_or(VfsError::NotMounted)?
+            .open_with_flags(&rel, flags, mode)?;
+        let global = mount::encode_node(mount_id, local).map_err(|_| VfsError::Unsupported)?;
+        self.retain(global);
+        Ok(File::with_flags(global, flags))
+    }
+
+    pub fn root_node(&mut self) -> Result<NodeId, VfsError> {
+        let local = self
+            .filesystems
+            .get_mut(&mount::ROOT_MOUNT)
+            .ok_or(VfsError::NotMounted)?
+            .open("/")?;
+        mount::encode_node(mount::ROOT_MOUNT, local).map_err(|_| VfsError::Unsupported)
     }
 
     pub fn stat(&mut self, path: &str) -> Result<Stat, VfsError> {
-        let node = self.root.open(path)?;
-        self.root.stat(node)
+        let (mount_id, rel) = self.mount_table.resolve(path).ok_or(VfsError::NotMounted)?;
+        let fs = self
+            .filesystems
+            .get_mut(&mount_id)
+            .ok_or(VfsError::NotMounted)?;
+        let local = fs.open(&rel)?;
+        let mut s = fs.stat(local)?;
+        s.node = mount::encode_node(mount_id, local).map_err(|_| VfsError::Unsupported)?;
+        Ok(s)
     }
 
     #[allow(dead_code)]
     pub fn stat_node(&mut self, node: NodeId) -> Result<Stat, VfsError> {
-        self.root.stat(node)
+        let (mount_id, local) = mount::decode_node(node);
+        let fs = self
+            .filesystems
+            .get_mut(&mount_id)
+            .ok_or(VfsError::NotMounted)?;
+        let mut s = fs.stat(local)?;
+        s.node = node;
+        Ok(s)
     }
 
     pub fn read_at(
@@ -280,7 +315,12 @@ impl Vfs {
         offset: u64,
         buffer: &mut [u8],
     ) -> Result<usize, VfsError> {
-        let stat = self.root.stat(node)?;
+        let (mount_id, local) = mount::decode_node(node);
+        let fs = self
+            .filesystems
+            .get_mut(&mount_id)
+            .ok_or(VfsError::NotMounted)?;
+        let stat = fs.stat(local)?;
         if stat.kind != FileType::Regular {
             return Err(VfsError::NotFile);
         }
@@ -289,7 +329,7 @@ impl Vfs {
         }
         let remaining = (stat.size - offset) as usize;
         let limit = buffer.len().min(remaining);
-        self.root.read(node, offset, &mut buffer[..limit])
+        fs.read(local, offset, &mut buffer[..limit])
     }
 
     #[allow(dead_code)]
@@ -305,11 +345,16 @@ impl Vfs {
         offset: u64,
         buffer: &[u8],
     ) -> Result<usize, VfsError> {
-        let stat = self.root.stat(node)?;
+        let (mount_id, local) = mount::decode_node(node);
+        let fs = self
+            .filesystems
+            .get_mut(&mount_id)
+            .ok_or(VfsError::NotMounted)?;
+        let stat = fs.stat(local)?;
         if stat.kind != FileType::Regular {
             return Err(VfsError::NotFile);
         }
-        self.root.write(node, offset, buffer)
+        fs.write(local, offset, buffer)
     }
 
     #[allow(dead_code)]
@@ -319,29 +364,40 @@ impl Vfs {
         Ok(count)
     }
 
-    /// Append atomically with respect to other VFS writers and return the new
-    /// end offset.
     pub fn append(&mut self, file: &mut File, buffer: &[u8]) -> Result<(usize, u64), VfsError> {
-        let stat = self.root.stat(file.node)?;
+        let (mount_id, local) = mount::decode_node(file.node);
+        let fs = self
+            .filesystems
+            .get_mut(&mount_id)
+            .ok_or(VfsError::NotMounted)?;
+        let stat = fs.stat(local)?;
         if stat.kind != FileType::Regular {
             return Err(VfsError::NotFile);
         }
-        let count = self.root.write(file.node, stat.size, buffer)?;
+        let count = fs.write(local, stat.size, buffer)?;
         let end = stat.size + count as u64;
         file.offset = end;
         Ok((count, end))
     }
 
     pub fn truncate(&mut self, node: NodeId, size: u64) -> Result<(), VfsError> {
-        let stat = self.root.stat(node)?;
+        let (mount_id, local) = mount::decode_node(node);
+        let fs = self
+            .filesystems
+            .get_mut(&mount_id)
+            .ok_or(VfsError::NotMounted)?;
+        let stat = fs.stat(local)?;
         if stat.kind != FileType::Regular {
             return Err(VfsError::NotFile);
         }
-        self.root.truncate(node, size)
+        fs.truncate(local, size)
     }
 
     pub fn sync(&mut self) -> Result<(), VfsError> {
-        self.root.sync()
+        for fs in self.filesystems.values_mut() {
+            fs.sync()?;
+        }
+        Ok(())
     }
 
     pub fn readdir(
@@ -349,14 +405,33 @@ impl Vfs {
         node: NodeId,
         cursor: &mut DirCursor,
     ) -> Result<Option<DirEntry>, VfsError> {
-        self.root.readdir(node, cursor)
+        let (mount_id, local) = mount::decode_node(node);
+        let fs = self
+            .filesystems
+            .get_mut(&mount_id)
+            .ok_or(VfsError::NotMounted)?;
+        match fs.readdir(local, cursor)? {
+            None => Ok(None),
+            Some(mut entry) => {
+                entry.node = mount::encode_node(mount_id, entry.node)
+                    .map_err(|_| VfsError::Unsupported)?;
+                Ok(Some(entry))
+            }
+        }
     }
 
     pub fn seek(&mut self, file: &mut File, offset: i64, whence: u8) -> Result<u64, VfsError> {
         let base = match whence {
             0 => 0i64,
             1 => file.offset as i64,
-            2 => self.root.stat(file.node)?.size as i64,
+            2 => {
+                let (mount_id, local) = mount::decode_node(file.node);
+                let fs = self
+                    .filesystems
+                    .get_mut(&mount_id)
+                    .ok_or(VfsError::NotMounted)?;
+                fs.stat(local)?.size as i64
+            }
             _ => return Err(VfsError::InvalidOffset),
         };
         let target = base.checked_add(offset).ok_or(VfsError::InvalidOffset)?;
@@ -365,6 +440,84 @@ impl Vfs {
         }
         file.offset = target as u64;
         Ok(file.offset)
+    }
+
+    pub fn mkdir(&mut self, path: &str, mode: u16) -> Result<NodeId, VfsError> {
+        let (mount_id, rel) = self.mount_table.resolve(path).ok_or(VfsError::NotMounted)?;
+        let local = self
+            .filesystems
+            .get_mut(&mount_id)
+            .ok_or(VfsError::NotMounted)?
+            .mkdir(&rel, mode)?;
+        mount::encode_node(mount_id, local).map_err(|_| VfsError::Unsupported)
+    }
+
+    pub fn rmdir(&mut self, path: &str) -> Result<(), VfsError> {
+        if self.mount_table.is_mount_point(path) {
+            return Err(VfsError::Busy);
+        }
+        let (mount_id, rel) = self.mount_table.resolve(path).ok_or(VfsError::NotMounted)?;
+        self.filesystems
+            .get_mut(&mount_id)
+            .ok_or(VfsError::NotMounted)?
+            .rmdir(&rel)
+    }
+
+    pub fn unlink(&mut self, path: &str) -> Result<NodeId, VfsError> {
+        if self.mount_table.is_mount_point(path) {
+            return Err(VfsError::Busy);
+        }
+        let (mount_id, rel) = self.mount_table.resolve(path).ok_or(VfsError::NotMounted)?;
+        let local = self
+            .filesystems
+            .get_mut(&mount_id)
+            .ok_or(VfsError::NotMounted)?
+            .open(&rel)?;
+        let global = mount::encode_node(mount_id, local).map_err(|_| VfsError::Unsupported)?;
+        let still_open = self.open_count(global) > 0;
+        let unlinked_local = self
+            .filesystems
+            .get_mut(&mount_id)
+            .ok_or(VfsError::NotMounted)?
+            .unlink(&rel, still_open)?;
+        mount::encode_node(mount_id, unlinked_local).map_err(|_| VfsError::Unsupported)
+    }
+
+    pub fn rename(&mut self, old_path: &str, new_path: &str) -> Result<(), VfsError> {
+        if self.mount_table.is_mount_point(old_path)
+            || self.mount_table.is_mount_point(new_path)
+        {
+            return Err(VfsError::Busy);
+        }
+        let (old_mount, old_rel) = self
+            .mount_table
+            .resolve(old_path)
+            .ok_or(VfsError::NotMounted)?;
+        let (new_mount, new_rel) = self
+            .mount_table
+            .resolve(new_path)
+            .ok_or(VfsError::NotMounted)?;
+        if old_mount != new_mount {
+            return Err(VfsError::CrossDevice);
+        }
+        let target_local = match self
+            .filesystems
+            .get_mut(&old_mount)
+            .ok_or(VfsError::NotMounted)?
+            .open(&new_rel)
+        {
+            Ok(node) => Some(node),
+            Err(VfsError::NotFound) => None,
+            Err(e) => return Err(e),
+        };
+        let target_open = target_local
+            .and_then(|local| mount::encode_node(old_mount, local).ok())
+            .map(|global| self.open_count(global) > 0)
+            .unwrap_or(false);
+        self.filesystems
+            .get_mut(&old_mount)
+            .ok_or(VfsError::NotMounted)?
+            .rename(&old_rel, &new_rel, target_open)
     }
 }
 
@@ -387,6 +540,7 @@ impl core::fmt::Display for VfsError {
             VfsError::ReadOnly => write!(formatter, "filesystem is read-only"),
             VfsError::NoSpace => write!(formatter, "no space left on device"),
             VfsError::FileTooLarge => write!(formatter, "file too large"),
+            VfsError::CrossDevice => write!(formatter, "cross-device operation"),
         }
     }
 }

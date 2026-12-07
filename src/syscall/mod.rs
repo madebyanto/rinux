@@ -105,6 +105,8 @@ fn dispatch(frame: &mut SyscallFrame) -> u64 {
         Some(abi::Syscall::Pselect6) => {
             sys_pselect6(frame, arg0, arg1, arg2, frame.r10, frame.r8, frame.r9)
         }
+        Some(abi::Syscall::Mount) => sys_mount(arg0, arg1, arg2, frame.r10, frame.r8),
+        Some(abi::Syscall::Umount2) => sys_umount2(arg0, arg1),
         None => abi::errno(abi::ENOSYS),
     }
 }
@@ -1289,6 +1291,7 @@ fn vfs_errno(error: VfsError) -> u64 {
         VfsError::ReadOnly => abi::errno(abi::EROFS),
         VfsError::NoSpace => abi::errno(abi::ENOSPC),
         VfsError::FileTooLarge => abi::errno(abi::EFBIG),
+        VfsError::CrossDevice => abi::errno(abi::EXDEV),
     }
 }
 
@@ -1778,4 +1781,45 @@ fn sys_pselect6(
     let result = do_select(nfds32, readfds, writefds, exceptfds, deadline, abi::SYS_PSELECT6);
     restore_poll_sigmask(saved);
     result
+}
+
+fn sys_mount(source: u64, target: u64, fstype: u64, _flags: u64, _data: u64) -> u64 {
+    let _source = match user_path(source) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let target = match user_path(target) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let fstype = match user_path(fstype) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    match fs::stat_path(&target) {
+        Ok(stat) if stat.kind == FileType::Directory => {}
+        Ok(_) => return abi::errno(abi::ENOTDIR),
+        Err(e) => return vfs_errno(e),
+    }
+    match fstype.as_str() {
+        "ext2" => abi::errno(abi::EBUSY),
+        _ => abi::errno(abi::ENODEV),
+    }
+}
+
+fn sys_umount2(target: u64, flags: u64) -> u64 {
+    if flags != 0 && flags != abi::MNT_DETACH {
+        return abi::errno(abi::EINVAL);
+    }
+    if flags == abi::MNT_DETACH {
+        return abi::errno(abi::EINVAL);
+    }
+    let target = match user_path(target) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    match fs::umount(&target) {
+        Ok(()) => 0,
+        Err(e) => vfs_errno(e),
+    }
 }

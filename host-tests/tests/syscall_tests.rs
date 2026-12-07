@@ -11,7 +11,7 @@ use hosttest::syscall_abi::{
     SYS_MPROTECT, SYS_MUNMAP, SYS_OPEN, SYS_PIPE, SYS_POLL, SYS_PPOLL, SYS_PSELECT6, SYS_READ,
     SYS_RENAME, SYS_RMDIR, SYS_RT_SIGACTION, SYS_RT_SIGPROCMASK, SYS_RT_SIGRETURN, SYS_SELECT,
     SYS_SETPGID, SYS_SETSID, SYS_STAT, SYS_SYNC, SYS_TRUNCATE, SYS_UNLINK, SYS_WAITPID,
-    SYS_WRITE,
+    SYS_WRITE, SYS_MOUNT, SYS_UMOUNT2, EXDEV, ENODEV, MNT_DETACH,
 };
 
 #[test]
@@ -196,4 +196,15 @@ fn errno_encodes_negative_values() {
     assert_eq!(errno(EPERM), (-(EPERM as i64)) as u64);
     assert_eq!(errno(EINTR), (-(EINTR as i64)) as u64);
     assert_eq!(errno(EBADF) & (1 << 63), 1 << 63);
+}
+
+#[test]
+fn mount_umount_syscall_numbers() {
+    assert_eq!(SYS_MOUNT, 165);
+    assert_eq!(SYS_UMOUNT2, 166);
+    assert_eq!(MNT_DETACH, 2);
+    assert_eq!(EXDEV, 18);
+    assert_eq!(ENODEV, 19);
+    assert_eq!(classify(SYS_MOUNT), Some(Syscall::Mount));
+    assert_eq!(classify(SYS_UMOUNT2), Some(Syscall::Umount2));
 }
