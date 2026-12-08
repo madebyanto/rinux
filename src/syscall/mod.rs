@@ -107,6 +107,7 @@ fn dispatch(frame: &mut SyscallFrame) -> u64 {
         }
         Some(abi::Syscall::Mount) => sys_mount(arg0, arg1, arg2, frame.r10, frame.r8),
         Some(abi::Syscall::Umount2) => sys_umount2(arg0, arg1),
+        Some(abi::Syscall::Getdents64) => sys_getdents64(arg0, arg1, arg2),
         None => abi::errno(abi::ENOSYS),
     }
 }
@@ -338,6 +339,17 @@ fn sys_open(path: u64, flags: u64, mode: u64) -> u64 {
     } else {
         (mode as u16) & 0o7777
     };
+    let special = match path.as_str() {
+        "/dev/tty" => Some(FdEntry::Keyboard),
+        "/dev/console" => Some(FdEntry::Console),
+        _ => None,
+    };
+    if let Some(entry) = special {
+        return match scheduler::current_install_fd(entry) {
+            Ok(fd) => fd as u64,
+            Err(error) => fd_errno(error),
+        };
+    }
     let file = match fs::open_with_flags(&path, flags, mode) {
         Ok(file) => file,
         Err(error) => return vfs_errno(error),
@@ -345,7 +357,6 @@ fn sys_open(path: u64, flags: u64, mode: u64) -> u64 {
     match scheduler::current_open_fd(file.node, flags) {
         Ok(fd) => fd as u64,
         Err(error) => {
-            // The open count was raised before the descriptor was installed.
             let _ = fs::close_node(file.node);
             fd_errno(error)
         }
@@ -378,6 +389,7 @@ fn sys_stat(path: u64, buffer: u64) -> u64 {
     let kind = match stat.kind {
         FileType::Regular => 1,
         FileType::Directory => 2,
+        FileType::CharDevice => 3,
         FileType::Other => 0,
     };
     let user_stat = UserStat {
@@ -1292,6 +1304,7 @@ fn vfs_errno(error: VfsError) -> u64 {
         VfsError::NoSpace => abi::errno(abi::ENOSPC),
         VfsError::FileTooLarge => abi::errno(abi::EFBIG),
         VfsError::CrossDevice => abi::errno(abi::EXDEV),
+        VfsError::Permission => abi::errno(abi::EPERM),
     }
 }
 
@@ -1783,11 +1796,7 @@ fn sys_pselect6(
     result
 }
 
-fn sys_mount(source: u64, target: u64, fstype: u64, _flags: u64, _data: u64) -> u64 {
-    let _source = match user_path(source) {
-        Ok(p) => p,
-        Err(e) => return e,
-    };
+fn sys_mount(_source: u64, target: u64, fstype: u64, _flags: u64, _data: u64) -> u64 {
     let target = match user_path(target) {
         Ok(p) => p,
         Err(e) => return e,
@@ -1803,6 +1812,27 @@ fn sys_mount(source: u64, target: u64, fstype: u64, _flags: u64, _data: u64) -> 
     }
     match fstype.as_str() {
         "ext2" => abi::errno(abi::EBUSY),
+        "devfs" => {
+            let seed = crate::proc::scheduler::current_ticks() | 1;
+            match fs::mount_fs(&target, alloc::boxed::Box::new(crate::fs::devfs::DevFs::new(seed))) {
+                Ok(()) => 0,
+                Err(e) => vfs_errno(e),
+            }
+        }
+        "procfs" => {
+            match fs::mount_fs(&target, alloc::boxed::Box::new(crate::fs::procfs::ProcFs::new(
+                alloc::boxed::Box::new(crate::fs::KernelProcInfo),
+            ))) {
+                Ok(()) => 0,
+                Err(e) => vfs_errno(e),
+            }
+        }
+        "tmpfs" => {
+            match fs::mount_fs(&target, alloc::boxed::Box::new(crate::fs::tmpfs::TmpFs::new())) {
+                Ok(()) => 0,
+                Err(e) => vfs_errno(e),
+            }
+        }
         _ => abi::errno(abi::ENODEV),
     }
 }
@@ -1822,4 +1852,72 @@ fn sys_umount2(target: u64, flags: u64) -> u64 {
         Ok(()) => 0,
         Err(e) => vfs_errno(e),
     }
+}
+
+fn filetype_to_dtype(kind: FileType) -> u8 {
+    match kind {
+        FileType::Regular => 8,
+        FileType::Directory => 4,
+        FileType::CharDevice => 2,
+        FileType::Other => 0,
+    }
+}
+
+fn write_dirent64(buf: &mut [u8], offset: usize, ino: u64, next_off: u64, dtype: u8, name: &[u8]) -> Option<usize> {
+    let name_len = name.len();
+    let base_size = size_of::<u64>() * 2 + size_of::<u16>() + size_of::<u8>();
+    let total = (base_size + name_len + 1 + 7) & !7;
+    if offset + total > buf.len() {
+        return None;
+    }
+    let dst = &mut buf[offset..offset + total];
+    dst[..8].copy_from_slice(&ino.to_ne_bytes());
+    dst[8..16].copy_from_slice(&next_off.to_ne_bytes());
+    dst[16..18].copy_from_slice(&(total as u16).to_ne_bytes());
+    dst[18] = dtype;
+    dst[19..19 + name_len].copy_from_slice(name);
+    dst[19 + name_len] = 0;
+    Some(total)
+}
+
+fn sys_getdents64(fd: u64, buf: u64, count: u64) -> u64 {
+    let count = count as usize;
+    if count == 0 {
+        return 0;
+    }
+    if !scheduler::current_user_writable(buf as usize, count) {
+        return abi::errno(abi::EFAULT);
+    }
+    let file_desc = match scheduler::current_fd_entry(fd as u32) {
+        Ok(FdEntry::File(f)) => f,
+        Ok(_) => return abi::errno(abi::ENOTDIR),
+        Err(e) => return fd_errno(e),
+    };
+    let node = file_desc.node;
+    let mut state = file_desc.state();
+    let mut cursor = crate::fs::vfs::DirCursor {
+        block: state.offset >> 16,
+        offset: (state.offset & 0xFFFF) as u16,
+    };
+    let mut written = 0usize;
+    let buf_slice = unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, count) };
+    loop {
+        match fs::readdir(node, &mut cursor) {
+            Err(e) => return vfs_errno(e),
+            Ok(None) => break,
+            Ok(Some(de)) => {
+                let next_off = (cursor.block << 16) | (cursor.offset as u64);
+                let dtype = filetype_to_dtype(de.kind);
+                let name_bytes = de.name.as_bytes();
+                match write_dirent64(buf_slice, written, de.node as u64, next_off, dtype, name_bytes) {
+                    None => break,
+                    Some(sz) => {
+                        state.offset = next_off;
+                        written += sz;
+                    }
+                }
+            }
+        }
+    }
+    written as u64
 }

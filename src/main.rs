@@ -105,6 +105,7 @@ pub extern "C" fn rust_main(multiboot_info: usize) -> ! {
         Ok(info) => info,
         Err(error) => fatal_display("ext2 mount failed", error),
     };
+    fs::auto_mount_virtual();
     if let Err(error) = scheduler::init() {
         fatal("scheduler initialization failed", error);
     }

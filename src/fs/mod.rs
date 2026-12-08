@@ -1,10 +1,13 @@
 pub mod binfmt_elf;
+pub mod devfs;
 pub mod elf;
 pub mod ext2;
 pub mod fd;
 pub mod mbr;
 pub mod pipe;
 pub mod poll;
+pub mod procfs;
+pub mod tmpfs;
 pub mod mount;
 pub mod vfs;
 
@@ -272,4 +275,70 @@ pub fn is_mount_point(path: &str) -> bool {
         .as_ref()
         .map(|vfs| vfs.is_mount_point(path))
         .unwrap_or(false)
+}
+
+#[cfg(target_os = "none")]
+pub struct KernelProcInfo;
+
+#[cfg(target_os = "none")]
+impl procfs::ProcInfo for KernelProcInfo {
+    fn uptime_ticks(&self) -> u64 {
+        crate::proc::scheduler::current_ticks()
+    }
+
+    fn free_frames(&self) -> usize {
+        crate::mm::frame_stats().0
+    }
+
+    fn total_frames(&self) -> usize {
+        crate::mm::frame_stats().1
+    }
+
+    fn current_pid(&self) -> u32 {
+        crate::proc::scheduler::current_pid().unwrap_or(0)
+    }
+
+    fn list_processes(&self) -> alloc::vec::Vec<procfs::ProcEntry> {
+        crate::proc::scheduler::list_proc_snapshots()
+            .into_iter()
+            .map(|s| procfs::ProcEntry {
+                pid: s.pid,
+                ppid: s.ppid,
+                pgid: s.pgid,
+                sid: s.sid,
+                state_char: s.state_char,
+                name: s.name,
+                vm_size_kb: 0,
+            })
+            .collect()
+    }
+}
+
+#[cfg(target_os = "none")]
+pub fn auto_mount_virtual() {
+    use alloc::boxed::Box;
+
+    let dirs = ["/dev", "/proc", "/tmp"];
+    for dir in &dirs {
+        let _ = mkdir(dir, 0o755);
+    }
+
+    let seed = crate::proc::scheduler::current_ticks() | 1;
+    if let Err(e) = mount_fs("/dev", Box::new(devfs::DevFs::new(seed))) {
+        crate::kprintln!("devfs mount failed: {}", e);
+    } else {
+        crate::kprintln!("devfs mounted at /dev");
+    }
+
+    if let Err(e) = mount_fs("/proc", Box::new(procfs::ProcFs::new(Box::new(KernelProcInfo)))) {
+        crate::kprintln!("procfs mount failed: {}", e);
+    } else {
+        crate::kprintln!("procfs mounted at /proc");
+    }
+
+    if let Err(e) = mount_fs("/tmp", Box::new(tmpfs::TmpFs::new())) {
+        crate::kprintln!("tmpfs mount failed: {}", e);
+    } else {
+        crate::kprintln!("tmpfs mounted at /tmp");
+    }
 }

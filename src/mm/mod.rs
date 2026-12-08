@@ -94,6 +94,13 @@ pub fn frame_refcount(address: usize) -> Result<u16, FrameError> {
     cpu::without_interrupts(|| FRAMES.lock().refcount(address))
 }
 
+pub fn frame_stats() -> (usize, usize) {
+    cpu::without_interrupts(|| {
+        let frames = FRAMES.lock();
+        (frames.free_frames(), FRAME_COUNT)
+    })
+}
+
 pub fn self_test() {
     let first = allocate_frame().expect("frame allocation failed");
     let second = allocate_frame().expect("frame allocation failed");

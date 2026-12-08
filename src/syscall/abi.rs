@@ -40,6 +40,7 @@ pub const SYS_SETSID: u64 = 112;
 pub const SYS_GETSID: u64 = 124;
 pub const SYS_PSELECT6: u64 = 270;
 pub const SYS_PPOLL: u64 = 271;
+pub const SYS_GETDENTS64: u64 = 217;
 pub const SYS_MOUNT: u64 = 165;
 pub const SYS_UMOUNT2: u64 = 166;
 
@@ -172,6 +173,7 @@ pub enum Syscall {
     Pselect6,
     Mount,
     Umount2,
+    Getdents64,
 }
 
 pub fn classify(number: u64) -> Option<Syscall> {
@@ -218,6 +220,7 @@ pub fn classify(number: u64) -> Option<Syscall> {
         SYS_PSELECT6 => Some(Syscall::Pselect6),
         SYS_MOUNT => Some(Syscall::Mount),
         SYS_UMOUNT2 => Some(Syscall::Umount2),
+        SYS_GETDENTS64 => Some(Syscall::Getdents64),
         _ => None,
     }
 }

@@ -449,7 +449,7 @@ pub fn fork_current(frame: &SyscallFrame) -> Result<Pid, ForkError> {
         let mut guard = SCHEDULER.lock();
         let scheduler = guard.as_mut().ok_or(ForkError::NoCurrent)?;
         let parent_pid = scheduler.current.ok_or(ForkError::NoCurrent)?;
-        let (address_space, vma, heap_start, heap_break, fds, signals, pgid, sid) = {
+        let (address_space, vma, heap_start, heap_break, fds, signals, pgid, sid, parent_name) = {
             let parent = scheduler
                 .process_mut(parent_pid)
                 .ok_or(ForkError::NoCurrent)?;
@@ -466,6 +466,7 @@ pub fn fork_current(frame: &SyscallFrame) -> Result<Pid, ForkError> {
                 SignalState::forked(&parent.signals),
                 parent.pgid,
                 parent.sid,
+                parent.name,
             )
         };
         let slot = scheduler
@@ -491,6 +492,7 @@ pub fn fork_current(frame: &SyscallFrame) -> Result<Pid, ForkError> {
             fds,
             signals,
             frame,
+            parent_name,
         )
         .map_err(|_| ForkError::OutOfMemory)?;
         scheduler.processes[slot] = Some(process);
@@ -1260,6 +1262,16 @@ pub fn current_user_executable(address: usize, length: usize) -> bool {
 }
 
 /// Installs fd 0/1/2 for the running process.
+pub fn current_install_fd(entry: FdEntry) -> Result<u32, FdError> {
+    cpu::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let scheduler = guard.as_mut().ok_or(FdError::NoProcess)?;
+        let pid = scheduler.current.ok_or(FdError::NoProcess)?;
+        let process = scheduler.process_mut(pid).ok_or(FdError::NoProcess)?;
+        process.fds.install(entry)
+    })
+}
+
 pub fn init_current_stdio() -> Result<(), SchedulerError> {
     cpu::without_interrupts(|| {
         let mut guard = SCHEDULER.lock();
@@ -1775,6 +1787,58 @@ pub fn take_saved_sigmask() -> Option<SigSet> {
         let process = scheduler.process_mut(pid)?;
         process.signals.saved_sigmask.take()
     })
+}
+
+pub struct ProcessSnapshot {
+    pub pid: u32,
+    pub ppid: u32,
+    pub pgid: u32,
+    pub sid: u32,
+    pub state_char: u8,
+    pub name: [u8; 16],
+}
+
+pub fn list_proc_snapshots() -> alloc::vec::Vec<ProcessSnapshot> {
+    cpu::without_interrupts(|| {
+        let guard = SCHEDULER.lock();
+        let Some(scheduler) = guard.as_ref() else {
+            return alloc::vec::Vec::new();
+        };
+        scheduler
+            .processes
+            .iter()
+            .flatten()
+            .filter(|p| p.state != ProcessState::Zombie)
+            .map(|p| ProcessSnapshot {
+                pid: p.pid,
+                ppid: p.parent.unwrap_or(0),
+                pgid: p.pgid,
+                sid: p.sid,
+                state_char: match p.state {
+                    ProcessState::Ready => b'S',
+                    ProcessState::Running => b'R',
+                    ProcessState::Blocked => b'D',
+                    ProcessState::Zombie => b'Z',
+                },
+                name: p.name,
+            })
+            .collect()
+    })
+}
+
+pub fn set_current_name(name: &[u8; 16]) {
+    cpu::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let Some(scheduler) = guard.as_mut() else {
+            return;
+        };
+        let Some(pid) = scheduler.current else {
+            return;
+        };
+        if let Some(process) = scheduler.process_mut(pid) {
+            process.name = *name;
+        }
+    });
 }
 
 pub fn exit_current(code: i32) -> ! {

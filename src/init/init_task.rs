@@ -62,19 +62,18 @@ pub extern "C" fn kernel_init() -> ! {
 /// the address space and user entry state are replaced. This function does not
 /// return on success.
 pub fn kernel_execve(path: &str, argv: &[&str], envp: &[&str]) -> Result<(), LoadError> {
-    // Stage 1: path validation.
     binfmt_elf::validate_init_path(path)?;
-    // Stage 2: open/stat and read the executable.
     let file = binfmt_elf::open_executable(path)?;
-    // Stage 3: ELF header and segment validation.
     let parsed = binfmt_elf::validate_elf(&file)?;
-    // Stage 4: image build (address space, segments, stack, argv/envp).
     let image = binfmt_elf::build_image(&file, &parsed, argv, envp)?;
-    // Stage 5: commit into the current process and enter ring 3.
-    commit(image)
+    let basename = path.rsplit('/').next().unwrap_or(path);
+    let mut name = [0u8; 16];
+    let len = basename.len().min(15);
+    name[..len].copy_from_slice(&basename.as_bytes()[..len]);
+    commit(image, name)
 }
 
-fn commit(image: ExecImage) -> ! {
+fn commit(image: ExecImage, name: [u8; 16]) -> ! {
     let ExecImage {
         entry,
         stack_top,
@@ -93,5 +92,6 @@ fn commit(image: ExecImage) -> ! {
     if scheduler::reset_signals_for_exec().is_err() {
         panic!("kernel_execve: cannot reset signal state");
     }
+    scheduler::set_current_name(&name);
     context::enter_user(entry, stack_top)
 }

@@ -205,6 +205,7 @@ pub struct Process {
     pub waiting_for: Option<WaitTarget>,
     pub exit_status: Option<ExitStatus>,
     pub wake_at: Option<u64>,
+    pub name: [u8; 16],
 }
 
 impl Process {
@@ -240,6 +241,7 @@ impl Process {
             waiting_for: None,
             exit_status: None,
             wake_at: None,
+            name: [0u8; 16],
         })
     }
 
@@ -255,6 +257,7 @@ impl Process {
         fds: FdTable,
         signals: SignalState,
         frame: &SyscallFrame,
+        name: [u8; 16],
     ) -> Result<Self, ProcessError> {
         let (mut kernel_stack, kernel_stack_top) = Self::allocate_stack()?;
         let context = context::prepare_fork_stack(&mut kernel_stack, frame);
@@ -276,6 +279,7 @@ impl Process {
             waiting_for: None,
             exit_status: None,
             wake_at: None,
+            name,
         })
     }
 

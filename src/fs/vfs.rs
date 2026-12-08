@@ -32,6 +32,7 @@ pub const O_SUPPORTED: u32 = O_ACCMODE
 pub enum FileType {
     Regular,
     Directory,
+    CharDevice,
     Other,
 }
 
@@ -109,6 +110,7 @@ pub enum VfsError {
     NoSpace,
     FileTooLarge,
     CrossDevice,
+    Permission,
 }
 
 pub trait FileSystem: Send {
@@ -321,15 +323,16 @@ impl Vfs {
             .get_mut(&mount_id)
             .ok_or(VfsError::NotMounted)?;
         let stat = fs.stat(local)?;
-        if stat.kind != FileType::Regular {
-            return Err(VfsError::NotFile);
+        match stat.kind {
+            FileType::Regular => {
+                if offset >= stat.size { return Ok(0); }
+                let remaining = (stat.size - offset) as usize;
+                let limit = buffer.len().min(remaining);
+                fs.read(local, offset, &mut buffer[..limit])
+            }
+            FileType::CharDevice => fs.read(local, offset, buffer),
+            _ => Err(VfsError::NotFile),
         }
-        if offset >= stat.size {
-            return Ok(0);
-        }
-        let remaining = (stat.size - offset) as usize;
-        let limit = buffer.len().min(remaining);
-        fs.read(local, offset, &mut buffer[..limit])
     }
 
     #[allow(dead_code)]
@@ -351,10 +354,10 @@ impl Vfs {
             .get_mut(&mount_id)
             .ok_or(VfsError::NotMounted)?;
         let stat = fs.stat(local)?;
-        if stat.kind != FileType::Regular {
-            return Err(VfsError::NotFile);
+        match stat.kind {
+            FileType::Regular | FileType::CharDevice => fs.write(local, offset, buffer),
+            _ => Err(VfsError::NotFile),
         }
-        fs.write(local, offset, buffer)
     }
 
     #[allow(dead_code)]
@@ -371,7 +374,7 @@ impl Vfs {
             .get_mut(&mount_id)
             .ok_or(VfsError::NotMounted)?;
         let stat = fs.stat(local)?;
-        if stat.kind != FileType::Regular {
+        if !matches!(stat.kind, FileType::Regular | FileType::CharDevice) {
             return Err(VfsError::NotFile);
         }
         let count = fs.write(local, stat.size, buffer)?;
@@ -541,6 +544,7 @@ impl core::fmt::Display for VfsError {
             VfsError::NoSpace => write!(formatter, "no space left on device"),
             VfsError::FileTooLarge => write!(formatter, "file too large"),
             VfsError::CrossDevice => write!(formatter, "cross-device operation"),
+            VfsError::Permission => write!(formatter, "operation not permitted"),
         }
     }
 }

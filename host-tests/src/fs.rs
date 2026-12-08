@@ -1,3 +1,5 @@
+#[path = "../../src/fs/devfs.rs"]
+pub mod devfs;
 #[path = "../../src/fs/elf.rs"]
 pub mod elf;
 #[path = "../../src/fs/ext2/mod.rs"]
@@ -10,6 +12,10 @@ pub mod mbr;
 pub mod pipe;
 #[path = "../../src/fs/poll.rs"]
 pub mod poll;
+#[path = "../../src/fs/procfs.rs"]
+pub mod procfs;
+#[path = "../../src/fs/tmpfs.rs"]
+pub mod tmpfs;
 pub mod ramdisk;
 #[path = "../../src/fs/mount.rs"]
 pub mod mount;
