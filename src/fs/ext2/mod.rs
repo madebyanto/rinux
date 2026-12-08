@@ -30,8 +30,11 @@ pub const MAX_PATH: usize = 256;
 const CACHE_ENTRIES: usize = 16;
 const S_IFREG: u16 = 0x8000;
 const S_IFDIR: u16 = 0x4000;
+const S_IFLNK: u16 = 0xA000;
 const EXT2_FT_REG_FILE: u8 = 1;
 const EXT2_FT_DIR: u8 = 2;
+const EXT2_FT_SYMLINK: u8 = 7;
+const FAST_SYMLINK_MAX: usize = 60;
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +67,7 @@ pub enum Ext2Error {
     CorruptInode,
     InvalidBlock,
     InvalidPath,
+    Permission,
 }
 
 impl core::fmt::Display for Ext2Error {
@@ -107,6 +111,7 @@ impl core::fmt::Display for Ext2Error {
             Ext2Error::CorruptInode => write!(formatter, "corrupt ext2 inode"),
             Ext2Error::InvalidBlock => write!(formatter, "invalid ext2 file block"),
             Ext2Error::InvalidPath => write!(formatter, "invalid path"),
+            Ext2Error::Permission => write!(formatter, "operation not permitted"),
         }
     }
 }
@@ -127,6 +132,7 @@ impl From<Ext2Error> for VfsError {
             Ext2Error::Busy => VfsError::Busy,
             Ext2Error::InvalidArgument => VfsError::InvalidArgument,
             Ext2Error::InvalidPath => VfsError::InvalidPath,
+            Ext2Error::Permission => VfsError::Permission,
             Ext2Error::UnsupportedFeature { .. }
             | Ext2Error::UnsupportedBlockSize(_)
             | Ext2Error::UnsupportedInodeSize(_)
@@ -726,6 +732,182 @@ impl<D: BlockDevice> Ext2<D> {
         Ok(child)
     }
 
+    pub fn create_symlink(
+        &mut self,
+        path: &str,
+        target: &str,
+    ) -> Result<NodeId, Ext2Error> {
+        self.require_writable()?;
+        if path.len() > MAX_PATH || target.is_empty() || target.len() > 4095 {
+            return Err(Ext2Error::InvalidPath);
+        }
+        let (parent_path, name) = split_parent(path)?;
+        let parent = self.lookup(parent_path)?;
+        let mut parent_inode = self.read_inode(parent)?;
+        self.check_directory_mutable(&parent_inode)?;
+        match self.find_entry(&parent_inode, name) {
+            Ok(_) => return Err(Ext2Error::AlreadyExists),
+            Err(Ext2Error::NotFound) => {}
+            Err(e) => return Err(e),
+        }
+        let group = layout::inode_location(&self.superblock, parent)
+            .map(|(g, _)| g as usize)
+            .unwrap_or(0);
+        let child = self.allocate_inode(group, false)?;
+        let inode_size = self.superblock.inode_size() as usize;
+        let mut inode = match Inode::empty(child, inode_size) {
+            Ok(i) => i,
+            Err(e) => {
+                let _ = self.free_inode(child, false);
+                return Err(e);
+            }
+        };
+        inode.set_mode(S_IFLNK | 0o777);
+        inode.set_links_count(1);
+        let now = self.now();
+        inode.set_atime(now);
+        inode.set_mtime(now);
+        inode.set_ctime(now);
+        let target_bytes = target.as_bytes();
+        let target_len = target_bytes.len();
+        let fast = target_len < FAST_SYMLINK_MAX;
+        if fast {
+            for i in 0..15 {
+                let start = i * 4;
+                if start >= target_len {
+                    break;
+                }
+                let end = (start + 4).min(target_len);
+                let mut chunk = [0u8; 4];
+                chunk[..end - start].copy_from_slice(&target_bytes[start..end]);
+                inode.set_block(i, u32::from_le_bytes(chunk));
+            }
+            inode.set_size(target_len as u64, self.superblock.has_large_file())?;
+        } else {
+            let block_size = self.superblock.block_size();
+            if target_len > block_size {
+                let _ = self.free_inode(child, false);
+                return Err(Ext2Error::FileTooLarge);
+            }
+            inode.set_size(target_len as u64, self.superblock.has_large_file())?;
+            let block = match self.allocate_block(group) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = self.free_inode(child, false);
+                    return Err(e);
+                }
+            };
+            let mut data = vec![0u8; block_size];
+            data[..target_len].copy_from_slice(target_bytes);
+            if let Err(e) = self.write_block(block as u64, &data) {
+                let _ = self.free_block(block);
+                let _ = self.free_inode(child, false);
+                return Err(e);
+            }
+            inode.set_block(0, block);
+            inode.add_sectors(self.sectors_per_block());
+        }
+        if let Err(e) = self.write_inode(&mut inode) {
+            if !fast {
+                let b = inode.block(0);
+                if b != 0 {
+                    let _ = self.free_block(b);
+                }
+            }
+            let _ = self.free_inode(child, false);
+            return Err(e);
+        }
+        if let Err(e) = self.add_dir_entry(&mut parent_inode, name, child, EXT2_FT_SYMLINK) {
+            if !fast {
+                let b = inode.block(0);
+                if b != 0 {
+                    let _ = self.free_block(b);
+                }
+            }
+            let _ = self.free_inode(child, false);
+            return Err(e);
+        }
+        self.device.flush()?;
+        Ok(child)
+    }
+
+    pub fn read_symlink(
+        &mut self,
+        node: NodeId,
+        buf: &mut [u8],
+    ) -> Result<usize, Ext2Error> {
+        let inode = self.read_inode(node)?;
+        if inode.kind() != FileType::Symlink {
+            return Err(Ext2Error::InvalidArgument);
+        }
+        let target_len = inode.size as usize;
+        if target_len == 0 {
+            return Ok(0);
+        }
+        use structs::u32_at;
+        let fast = u32_at(inode.raw(), 28) == 0;
+        let n = target_len.min(buf.len());
+        if fast {
+            let mut raw_target = [0u8; 60];
+            for i in 0..15 {
+                let val = inode.block(i).to_le_bytes();
+                raw_target[i * 4..(i + 1) * 4].copy_from_slice(&val);
+            }
+            buf[..n].copy_from_slice(&raw_target[..n]);
+        } else {
+            let disk_block = self.map_block(&inode, 0)?;
+            if disk_block == 0 {
+                return Err(Ext2Error::CorruptInode);
+            }
+            let data = self.read_block_vec(disk_block as u64)?;
+            let available = data.len().min(target_len);
+            let n2 = available.min(buf.len());
+            buf[..n2].copy_from_slice(&data[..n2]);
+            return Ok(n2);
+        }
+        Ok(n)
+    }
+
+    pub fn create_link(
+        &mut self,
+        oldpath: &str,
+        newpath: &str,
+    ) -> Result<(), Ext2Error> {
+        self.require_writable()?;
+        if oldpath.len() > MAX_PATH || newpath.len() > MAX_PATH {
+            return Err(Ext2Error::InvalidPath);
+        }
+        let old_node = self.lookup(oldpath)?;
+        let mut old_inode = self.read_inode(old_node)?;
+        if old_inode.is_dir() {
+            return Err(Ext2Error::Permission);
+        }
+        let (new_parent_path, new_name) = split_parent(newpath)?;
+        let new_parent = self.lookup(new_parent_path)?;
+        let mut new_parent_inode = self.read_inode(new_parent)?;
+        self.check_directory_mutable(&new_parent_inode)?;
+        match self.find_entry(&new_parent_inode, new_name) {
+            Ok(_) => return Err(Ext2Error::AlreadyExists),
+            Err(Ext2Error::NotFound) => {}
+            Err(e) => return Err(e),
+        }
+        let links = old_inode.links_count().saturating_add(1);
+        old_inode.set_links_count(links);
+        let now = self.now();
+        old_inode.set_ctime(now);
+        self.write_inode(&mut old_inode)?;
+        if let Err(e) =
+            self.add_dir_entry(&mut new_parent_inode, new_name, old_node, inode_file_type(&old_inode))
+        {
+            let mut undo = self.read_inode(old_node)?;
+            let links2 = undo.links_count().saturating_sub(1);
+            undo.set_links_count(links2);
+            let _ = self.write_inode(&mut undo);
+            return Err(e);
+        }
+        self.device.flush()
+    }
+
     /// Insert a directory entry, allocating a new directory block if needed.
     fn add_dir_entry(
         &mut self,
@@ -1238,8 +1420,16 @@ impl<D: BlockDevice> Ext2<D> {
         self.touch_inode(directory)
     }
 
-    /// Free every data and indirect block owned by `inode` and zero its size.
     fn free_inode_contents(&mut self, inode: &mut Inode) -> Result<(), Ext2Error> {
+        if inode.kind() == FileType::Symlink {
+            use structs::u32_at;
+            if u32_at(inode.raw(), 28) == 0 {
+                for i in 0..15 {
+                    inode.set_block(i, 0);
+                }
+                return inode.set_size(0, self.superblock.has_large_file());
+            }
+        }
         self.free_blocks_from(inode, 0)?;
         inode.set_size(0, self.superblock.has_large_file())
     }
@@ -1808,6 +1998,7 @@ impl<D: BlockDevice> Ext2<D> {
             let kind = match raw.file_type {
                 1 => FileType::Regular,
                 2 => FileType::Directory,
+                7 => FileType::Symlink,
                 _ => FileType::Other,
             };
             return Ok(Some(DirEntry {
@@ -1996,10 +2187,11 @@ fn check_namespace_name(name: &str) -> Result<(), Ext2Error> {
 }
 
 fn inode_file_type(inode: &Inode) -> u8 {
-    if inode.is_dir() {
-        EXT2_FT_DIR
-    } else {
-        EXT2_FT_REG_FILE
+    use super::vfs::FileType;
+    match inode.kind() {
+        FileType::Directory => EXT2_FT_DIR,
+        FileType::Symlink => EXT2_FT_SYMLINK,
+        _ => EXT2_FT_REG_FILE,
     }
 }
 
@@ -2108,6 +2300,18 @@ impl<D: BlockDevice + Send> FileSystem for Ext2<D> {
 
     fn sync(&mut self) -> Result<(), VfsError> {
         Ext2::sync(self).map_err(VfsError::from)
+    }
+
+    fn symlink(&mut self, path: &str, target: &str) -> Result<NodeId, VfsError> {
+        Ext2::create_symlink(self, path, target).map_err(VfsError::from)
+    }
+
+    fn link(&mut self, oldpath: &str, newpath: &str) -> Result<(), VfsError> {
+        Ext2::create_link(self, oldpath, newpath).map_err(VfsError::from)
+    }
+
+    fn readlink(&mut self, node: NodeId, buf: &mut [u8]) -> Result<usize, VfsError> {
+        Ext2::read_symlink(self, node, buf).map_err(VfsError::from)
     }
 
     fn readdir(

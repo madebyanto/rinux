@@ -263,6 +263,30 @@ pub fn mount_fs(path: &str, fs: Box<dyn vfs::FileSystem>) -> Result<(), VfsError
     vfs.add_mount(path, fs).map(|_| ())
 }
 
+pub fn symlink(target: &str, linkpath: &str) -> Result<NodeId, VfsError> {
+    let mut guard = VFS.lock();
+    let vfs = guard.as_mut().ok_or(VfsError::NotMounted)?;
+    vfs.symlink(target, linkpath)
+}
+
+pub fn link(oldpath: &str, newpath: &str) -> Result<(), VfsError> {
+    let mut guard = VFS.lock();
+    let vfs = guard.as_mut().ok_or(VfsError::NotMounted)?;
+    vfs.link(oldpath, newpath)
+}
+
+pub fn readlink(path: &str) -> Result<alloc::vec::Vec<u8>, VfsError> {
+    let mut guard = VFS.lock();
+    let vfs = guard.as_mut().ok_or(VfsError::NotMounted)?;
+    vfs.readlink_path(path)
+}
+
+pub fn lstat_path(path: &str) -> Result<vfs::Stat, VfsError> {
+    let mut guard = VFS.lock();
+    let vfs = guard.as_mut().ok_or(VfsError::NotMounted)?;
+    vfs.lstat(path)
+}
+
 pub fn umount(path: &str) -> Result<(), VfsError> {
     let mut guard = VFS.lock();
     let vfs = guard.as_mut().ok_or(VfsError::NotMounted)?;

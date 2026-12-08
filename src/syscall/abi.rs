@@ -8,6 +8,7 @@ pub const SYS_WRITE: u64 = 1;
 pub const SYS_OPEN: u64 = 2;
 pub const SYS_CLOSE: u64 = 3;
 pub const SYS_STAT: u64 = 4;
+pub const SYS_LSTAT: u64 = 6;
 pub const SYS_LSEEK: u64 = 8;
 pub const SYS_MMAP: u64 = 9;
 pub const SYS_MPROTECT: u64 = 10;
@@ -31,7 +32,10 @@ pub const SYS_FTRUNCATE: u64 = 77;
 pub const SYS_RENAME: u64 = 82;
 pub const SYS_MKDIR: u64 = 83;
 pub const SYS_RMDIR: u64 = 84;
+pub const SYS_LINK: u64 = 86;
 pub const SYS_UNLINK: u64 = 87;
+pub const SYS_SYMLINK: u64 = 88;
+pub const SYS_READLINK: u64 = 89;
 pub const SYS_SYNC: u64 = 162;
 pub const SYS_DUP3: u64 = 292;
 pub const SYS_SETPGID: u64 = 109;
@@ -71,6 +75,7 @@ pub const EMFILE: i64 = 24;
 pub const EFBIG: i64 = 27;
 pub const ENOSPC: i64 = 28;
 pub const ENOTEMPTY: i64 = 39;
+pub const ELOOP: i64 = 40;
 pub const EPIPE: i64 = 32;
 pub const EROFS: i64 = 30;
 pub const ENAMETOOLONG: i64 = 36;
@@ -83,8 +88,8 @@ pub const ENOTTY: i64 = 25;
 pub use crate::fs::fd::FD_CLOEXEC;
 #[allow(unused_imports)]
 pub use crate::fs::vfs::{
-    O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DSYNC, O_EXCL, O_NONBLOCK, O_RDONLY, O_RDWR,
-    O_SUPPORTED, O_SYNC, O_TRUNC, O_WRONLY,
+    O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DSYNC, O_EXCL, O_NOFOLLOW, O_NONBLOCK, O_RDONLY,
+    O_RDWR, O_SUPPORTED, O_SYNC, O_TRUNC, O_WRONLY,
 };
 
 /// `fcntl` commands supported by the descriptor layer.
@@ -160,7 +165,11 @@ pub enum Syscall {
     Rename,
     Mkdir,
     Rmdir,
+    Link,
     Unlink,
+    Symlink,
+    Readlink,
+    Lstat,
     Sync,
     Exit,
     SetPgid,
@@ -183,6 +192,7 @@ pub fn classify(number: u64) -> Option<Syscall> {
         SYS_OPEN => Some(Syscall::Open),
         SYS_CLOSE => Some(Syscall::Close),
         SYS_STAT => Some(Syscall::Stat),
+        SYS_LSTAT => Some(Syscall::Lstat),
         SYS_IOCTL => Some(Syscall::Ioctl),
         SYS_LSEEK => Some(Syscall::Lseek),
         SYS_MMAP => Some(Syscall::Mmap),
@@ -207,7 +217,10 @@ pub fn classify(number: u64) -> Option<Syscall> {
         SYS_RENAME => Some(Syscall::Rename),
         SYS_MKDIR => Some(Syscall::Mkdir),
         SYS_RMDIR => Some(Syscall::Rmdir),
+        SYS_LINK => Some(Syscall::Link),
         SYS_UNLINK => Some(Syscall::Unlink),
+        SYS_SYMLINK => Some(Syscall::Symlink),
+        SYS_READLINK => Some(Syscall::Readlink),
         SYS_SYNC => Some(Syscall::Sync),
         SYS_EXIT => Some(Syscall::Exit),
         SYS_SETPGID => Some(Syscall::SetPgid),

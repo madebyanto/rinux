@@ -2,6 +2,8 @@ use super::mount::{self, MountId, MountTable, MountTableError};
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
+use alloc::string::ToString;
+use alloc::vec::Vec;
 
 pub type NodeId = u32;
 
@@ -17,6 +19,7 @@ pub const O_NONBLOCK: u32 = 0o4000;
 pub const O_DSYNC: u32 = 0o10000;
 pub const O_SYNC: u32 = 0o4010000;
 pub const O_CLOEXEC: u32 = 0o2000000;
+pub const O_NOFOLLOW: u32 = 0o400000;
 
 pub const O_SUPPORTED: u32 = O_ACCMODE
     | O_CREAT
@@ -26,13 +29,17 @@ pub const O_SUPPORTED: u32 = O_ACCMODE
     | O_NONBLOCK
     | O_DSYNC
     | O_SYNC
-    | O_CLOEXEC;
+    | O_CLOEXEC
+    | O_NOFOLLOW;
+
+const MAX_SYMLINK_DEPTH: u32 = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileType {
     Regular,
     Directory,
     CharDevice,
+    Symlink,
     Other,
 }
 
@@ -111,6 +118,7 @@ pub enum VfsError {
     FileTooLarge,
     CrossDevice,
     Permission,
+    Loop,
 }
 
 pub trait FileSystem: Send {
@@ -154,6 +162,21 @@ pub trait FileSystem: Send {
     fn release_unlinked(&mut self, node: NodeId) -> Result<(), VfsError> {
         let _ = node;
         Ok(())
+    }
+
+    fn symlink(&mut self, path: &str, target: &str) -> Result<NodeId, VfsError> {
+        let _ = (path, target);
+        Err(VfsError::Unsupported)
+    }
+
+    fn link(&mut self, oldpath: &str, newpath: &str) -> Result<(), VfsError> {
+        let _ = (oldpath, newpath);
+        Err(VfsError::Unsupported)
+    }
+
+    fn readlink(&mut self, node: NodeId, buf: &mut [u8]) -> Result<usize, VfsError> {
+        let _ = (node, buf);
+        Err(VfsError::InvalidArgument)
     }
 
     fn stat(&mut self, node: NodeId) -> Result<Stat, VfsError>;
@@ -249,8 +272,95 @@ impl Vfs {
         self.open_nodes.get(&node).copied().unwrap_or(0)
     }
 
+    fn walk_path(&mut self, path: &str, follow_final: bool) -> Result<String, VfsError> {
+        let mut pending: Vec<String> = path
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        pending.reverse();
+        let mut resolved: Vec<String> = Vec::new();
+        let mut depth: u32 = 0;
+        while let Some(component) = pending.pop() {
+            if component == "." {
+                continue;
+            }
+            if component == ".." {
+                resolved.pop();
+                continue;
+            }
+            let is_final = pending.is_empty();
+            if !follow_final && is_final {
+                resolved.push(component);
+                continue;
+            }
+            let mut candidate = String::from("/");
+            for part in resolved.iter() {
+                candidate.push_str(part);
+                candidate.push('/');
+            }
+            candidate.push_str(&component);
+            let stat_result = {
+                match self.mount_table.resolve(&candidate) {
+                    Some((mount_id, rel)) => match self.filesystems.get_mut(&mount_id) {
+                        Some(fs) => match fs.open(&rel) {
+                            Ok(node) => fs.stat(node).ok().map(|s| s.kind),
+                            Err(VfsError::NotFound) => None,
+                            Err(e) => return Err(e),
+                        },
+                        None => None,
+                    },
+                    None => None,
+                }
+            };
+            if stat_result == Some(FileType::Symlink) {
+                if depth >= MAX_SYMLINK_DEPTH {
+                    return Err(VfsError::Loop);
+                }
+                depth += 1;
+                let target = {
+                    let (mount_id, rel) = self
+                        .mount_table
+                        .resolve(&candidate)
+                        .ok_or(VfsError::NotFound)?;
+                    let fs = self
+                        .filesystems
+                        .get_mut(&mount_id)
+                        .ok_or(VfsError::NotMounted)?;
+                    let node = fs.open(&rel)?;
+                    let mut buf = alloc::vec![0u8; 4096];
+                    let n = fs.readlink(node, &mut buf)?;
+                    core::str::from_utf8(&buf[..n])
+                        .map_err(|_| VfsError::Corrupt)?
+                        .to_string()
+                };
+                if target.starts_with('/') {
+                    resolved.clear();
+                }
+                let mut new_parts: Vec<String> = target
+                    .split('/')
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect();
+                new_parts.reverse();
+                pending.extend(new_parts);
+            } else {
+                resolved.push(component);
+            }
+        }
+        let mut result = String::from("/");
+        for (idx, part) in resolved.iter().enumerate() {
+            if idx > 0 {
+                result.push('/');
+            }
+            result.push_str(part);
+        }
+        Ok(result)
+    }
+
     pub fn open(&mut self, path: &str) -> Result<File, VfsError> {
-        let (mount_id, rel) = self.mount_table.resolve(path).ok_or(VfsError::NotMounted)?;
+        let resolved = self.walk_path(path, true)?;
+        let (mount_id, rel) = self.mount_table.resolve(&resolved).ok_or(VfsError::NotMounted)?;
         let local = self
             .filesystems
             .get_mut(&mount_id)
@@ -267,12 +377,21 @@ impl Vfs {
         flags: u32,
         mode: u16,
     ) -> Result<File, VfsError> {
-        let (mount_id, rel) = self.mount_table.resolve(path).ok_or(VfsError::NotMounted)?;
-        let local = self
+        let follow_final = flags & O_NOFOLLOW == 0;
+        let resolved = self.walk_path(path, follow_final)?;
+        let (mount_id, rel) = self.mount_table.resolve(&resolved).ok_or(VfsError::NotMounted)?;
+        let fs = self
             .filesystems
             .get_mut(&mount_id)
-            .ok_or(VfsError::NotMounted)?
-            .open_with_flags(&rel, flags, mode)?;
+            .ok_or(VfsError::NotMounted)?;
+        let local = fs.open_with_flags(&rel, flags & !O_NOFOLLOW, mode)?;
+        if !follow_final {
+            if let Ok(s) = fs.stat(local) {
+                if s.kind == FileType::Symlink {
+                    return Err(VfsError::Loop);
+                }
+            }
+        }
         let global = mount::encode_node(mount_id, local).map_err(|_| VfsError::Unsupported)?;
         self.retain(global);
         Ok(File::with_flags(global, flags))
@@ -288,7 +407,8 @@ impl Vfs {
     }
 
     pub fn stat(&mut self, path: &str) -> Result<Stat, VfsError> {
-        let (mount_id, rel) = self.mount_table.resolve(path).ok_or(VfsError::NotMounted)?;
+        let resolved = self.walk_path(path, true)?;
+        let (mount_id, rel) = self.mount_table.resolve(&resolved).ok_or(VfsError::NotMounted)?;
         let fs = self
             .filesystems
             .get_mut(&mount_id)
@@ -297,6 +417,74 @@ impl Vfs {
         let mut s = fs.stat(local)?;
         s.node = mount::encode_node(mount_id, local).map_err(|_| VfsError::Unsupported)?;
         Ok(s)
+    }
+
+    pub fn lstat(&mut self, path: &str) -> Result<Stat, VfsError> {
+        let resolved = self.walk_path(path, false)?;
+        let (mount_id, rel) = self.mount_table.resolve(&resolved).ok_or(VfsError::NotMounted)?;
+        let fs = self
+            .filesystems
+            .get_mut(&mount_id)
+            .ok_or(VfsError::NotMounted)?;
+        let local = fs.open(&rel)?;
+        let mut s = fs.stat(local)?;
+        s.node = mount::encode_node(mount_id, local).map_err(|_| VfsError::Unsupported)?;
+        Ok(s)
+    }
+
+    pub fn readlink_path(&mut self, path: &str) -> Result<Vec<u8>, VfsError> {
+        let resolved = self.walk_path(path, false)?;
+        let (mount_id, rel) = self.mount_table.resolve(&resolved).ok_or(VfsError::NotMounted)?;
+        let fs = self
+            .filesystems
+            .get_mut(&mount_id)
+            .ok_or(VfsError::NotMounted)?;
+        let local = fs.open(&rel)?;
+        let s = fs.stat(local)?;
+        if s.kind != FileType::Symlink {
+            return Err(VfsError::InvalidArgument);
+        }
+        let mut buf = alloc::vec![0u8; 4096];
+        let n = fs.readlink(local, &mut buf)?;
+        buf.truncate(n);
+        Ok(buf)
+    }
+
+    pub fn symlink(&mut self, target: &str, linkpath: &str) -> Result<NodeId, VfsError> {
+        let resolved = self.walk_path(linkpath, false)?;
+        if self.mount_table.is_mount_point(&resolved) {
+            return Err(VfsError::Busy);
+        }
+        let (mount_id, rel) = self.mount_table.resolve(&resolved).ok_or(VfsError::NotMounted)?;
+        let local = self
+            .filesystems
+            .get_mut(&mount_id)
+            .ok_or(VfsError::NotMounted)?
+            .symlink(&rel, target)?;
+        mount::encode_node(mount_id, local).map_err(|_| VfsError::Unsupported)
+    }
+
+    pub fn link(&mut self, oldpath: &str, newpath: &str) -> Result<(), VfsError> {
+        let old_resolved = self.walk_path(oldpath, true)?;
+        let new_resolved = self.walk_path(newpath, false)?;
+        if self.mount_table.is_mount_point(&new_resolved) {
+            return Err(VfsError::Busy);
+        }
+        let (old_mount, old_rel) = self
+            .mount_table
+            .resolve(&old_resolved)
+            .ok_or(VfsError::NotMounted)?;
+        let (new_mount, new_rel) = self
+            .mount_table
+            .resolve(&new_resolved)
+            .ok_or(VfsError::NotMounted)?;
+        if old_mount != new_mount {
+            return Err(VfsError::CrossDevice);
+        }
+        self.filesystems
+            .get_mut(&old_mount)
+            .ok_or(VfsError::NotMounted)?
+            .link(&old_rel, &new_rel)
     }
 
     #[allow(dead_code)]
@@ -446,7 +634,8 @@ impl Vfs {
     }
 
     pub fn mkdir(&mut self, path: &str, mode: u16) -> Result<NodeId, VfsError> {
-        let (mount_id, rel) = self.mount_table.resolve(path).ok_or(VfsError::NotMounted)?;
+        let resolved = self.walk_path(path, false)?;
+        let (mount_id, rel) = self.mount_table.resolve(&resolved).ok_or(VfsError::NotMounted)?;
         let local = self
             .filesystems
             .get_mut(&mount_id)
@@ -456,10 +645,11 @@ impl Vfs {
     }
 
     pub fn rmdir(&mut self, path: &str) -> Result<(), VfsError> {
-        if self.mount_table.is_mount_point(path) {
+        let resolved = self.walk_path(path, false)?;
+        if self.mount_table.is_mount_point(&resolved) {
             return Err(VfsError::Busy);
         }
-        let (mount_id, rel) = self.mount_table.resolve(path).ok_or(VfsError::NotMounted)?;
+        let (mount_id, rel) = self.mount_table.resolve(&resolved).ok_or(VfsError::NotMounted)?;
         self.filesystems
             .get_mut(&mount_id)
             .ok_or(VfsError::NotMounted)?
@@ -467,10 +657,11 @@ impl Vfs {
     }
 
     pub fn unlink(&mut self, path: &str) -> Result<NodeId, VfsError> {
-        if self.mount_table.is_mount_point(path) {
+        let resolved = self.walk_path(path, false)?;
+        if self.mount_table.is_mount_point(&resolved) {
             return Err(VfsError::Busy);
         }
-        let (mount_id, rel) = self.mount_table.resolve(path).ok_or(VfsError::NotMounted)?;
+        let (mount_id, rel) = self.mount_table.resolve(&resolved).ok_or(VfsError::NotMounted)?;
         let local = self
             .filesystems
             .get_mut(&mount_id)
@@ -487,18 +678,20 @@ impl Vfs {
     }
 
     pub fn rename(&mut self, old_path: &str, new_path: &str) -> Result<(), VfsError> {
-        if self.mount_table.is_mount_point(old_path)
-            || self.mount_table.is_mount_point(new_path)
+        let old_resolved = self.walk_path(old_path, false)?;
+        let new_resolved = self.walk_path(new_path, false)?;
+        if self.mount_table.is_mount_point(&old_resolved)
+            || self.mount_table.is_mount_point(&new_resolved)
         {
             return Err(VfsError::Busy);
         }
         let (old_mount, old_rel) = self
             .mount_table
-            .resolve(old_path)
+            .resolve(&old_resolved)
             .ok_or(VfsError::NotMounted)?;
         let (new_mount, new_rel) = self
             .mount_table
-            .resolve(new_path)
+            .resolve(&new_resolved)
             .ok_or(VfsError::NotMounted)?;
         if old_mount != new_mount {
             return Err(VfsError::CrossDevice);
@@ -545,6 +738,7 @@ impl core::fmt::Display for VfsError {
             VfsError::FileTooLarge => write!(formatter, "file too large"),
             VfsError::CrossDevice => write!(formatter, "cross-device operation"),
             VfsError::Permission => write!(formatter, "operation not permitted"),
+            VfsError::Loop => write!(formatter, "too many symbolic links"),
         }
     }
 }

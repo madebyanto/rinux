@@ -360,6 +360,7 @@ impl Inode {
         match self.mode & 0xF000 {
             0x8000 => FileType::Regular,
             0x4000 => FileType::Directory,
+            0xA000 => FileType::Symlink,
             _ => FileType::Other,
         }
     }
@@ -411,8 +412,10 @@ impl Inode {
         if self.kind() == FileType::Regular && large_file {
             put_u32(&mut self.raw, 108, (self.size >> 32) as u32);
         }
-        for (index, block) in self.blocks.iter().enumerate() {
-            put_u32(&mut self.raw, 40 + index * 4, *block);
+        if self.kind() != FileType::Symlink || u32_at(&self.raw, 28) != 0 {
+            for (index, block) in self.blocks.iter().enumerate() {
+                put_u32(&mut self.raw, 40 + index * 4, *block);
+            }
         }
         Ok(())
     }

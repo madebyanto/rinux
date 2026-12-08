@@ -68,6 +68,7 @@ fn dispatch(frame: &mut SyscallFrame) -> u64 {
         Some(abi::Syscall::Open) => sys_open(arg0, arg1, arg2),
         Some(abi::Syscall::Close) => sys_close(arg0),
         Some(abi::Syscall::Stat) => sys_stat(arg0, arg1),
+        Some(abi::Syscall::Lstat) => sys_lstat(arg0, arg1),
         Some(abi::Syscall::Ioctl) => sys_ioctl(arg0, arg1, arg2),
         Some(abi::Syscall::Lseek) => sys_lseek(arg0, arg1, arg2),
         Some(abi::Syscall::Mmap) => sys_mmap(arg0, arg1, arg2, frame.r10, frame.r8, frame.r9),
@@ -92,7 +93,10 @@ fn dispatch(frame: &mut SyscallFrame) -> u64 {
         Some(abi::Syscall::Rename) => sys_rename(arg0, arg1),
         Some(abi::Syscall::Mkdir) => sys_mkdir(arg0, arg1),
         Some(abi::Syscall::Rmdir) => sys_rmdir(arg0),
+        Some(abi::Syscall::Link) => sys_link(arg0, arg1),
         Some(abi::Syscall::Unlink) => sys_unlink(arg0),
+        Some(abi::Syscall::Symlink) => sys_symlink(arg0, arg1),
+        Some(abi::Syscall::Readlink) => sys_readlink(arg0, arg1, arg2),
         Some(abi::Syscall::Sync) => sys_sync(),
         Some(abi::Syscall::Exit) => sys_exit(arg0),
         Some(abi::Syscall::SetPgid) => sys_setpgid(arg0, arg1),
@@ -390,6 +394,7 @@ fn sys_stat(path: u64, buffer: u64) -> u64 {
         FileType::Regular => 1,
         FileType::Directory => 2,
         FileType::CharDevice => 3,
+        FileType::Symlink => 4,
         FileType::Other => 0,
     };
     let user_stat = UserStat {
@@ -401,6 +406,87 @@ fn sys_stat(path: u64, buffer: u64) -> u64 {
     };
     unsafe { core::ptr::write_unaligned(buffer as *mut UserStat, user_stat) };
     0
+}
+
+fn sys_lstat(path: u64, buffer: u64) -> u64 {
+    let path = match user_path(path) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    let stat = match fs::lstat_path(&path) {
+        Ok(stat) => stat,
+        Err(error) => return vfs_errno(error),
+    };
+    if !scheduler::current_user_writable(buffer as usize, size_of::<UserStat>()) {
+        return abi::errno(abi::EFAULT);
+    }
+    let kind = match stat.kind {
+        FileType::Regular => 1,
+        FileType::Directory => 2,
+        FileType::CharDevice => 3,
+        FileType::Symlink => 4,
+        FileType::Other => 0,
+    };
+    let user_stat = UserStat {
+        ino: stat.node,
+        mode: stat.mode as u32,
+        size: stat.size,
+        kind,
+        pad: 0,
+    };
+    unsafe { core::ptr::write_unaligned(buffer as *mut UserStat, user_stat) };
+    0
+}
+
+fn sys_link(oldpath: u64, newpath: u64) -> u64 {
+    let old = match user_path(oldpath) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let new = match user_path(newpath) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    match fs::link(&old, &new) {
+        Ok(()) => 0,
+        Err(e) => vfs_errno(e),
+    }
+}
+
+fn sys_symlink(target: u64, linkpath: u64) -> u64 {
+    let tgt = match user_path(target) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let lp = match user_path(linkpath) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    match fs::symlink(&tgt, &lp) {
+        Ok(_) => 0,
+        Err(e) => vfs_errno(e),
+    }
+}
+
+fn sys_readlink(path: u64, buf: u64, bufsiz: u64) -> u64 {
+    let path = match user_path(path) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let bufsiz = bufsiz as usize;
+    if bufsiz == 0 {
+        return abi::errno(abi::EINVAL);
+    }
+    if !scheduler::current_user_writable(buf as usize, bufsiz) {
+        return abi::errno(abi::EFAULT);
+    }
+    let target = match fs::readlink(&path) {
+        Ok(t) => t,
+        Err(e) => return vfs_errno(e),
+    };
+    let n = target.len().min(bufsiz);
+    unsafe { core::ptr::copy_nonoverlapping(target.as_ptr(), buf as *mut u8, n) };
+    n as u64
 }
 
 fn sys_lseek(fd: u64, offset: u64, whence: u64) -> u64 {
@@ -1305,6 +1391,7 @@ fn vfs_errno(error: VfsError) -> u64 {
         VfsError::FileTooLarge => abi::errno(abi::EFBIG),
         VfsError::CrossDevice => abi::errno(abi::EXDEV),
         VfsError::Permission => abi::errno(abi::EPERM),
+        VfsError::Loop => abi::errno(abi::ELOOP),
     }
 }
 
@@ -1859,6 +1946,7 @@ fn filetype_to_dtype(kind: FileType) -> u8 {
         FileType::Regular => 8,
         FileType::Directory => 4,
         FileType::CharDevice => 2,
+        FileType::Symlink => 10,
         FileType::Other => 0,
     }
 }

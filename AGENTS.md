@@ -71,6 +71,22 @@ Do not run `cargo test` inside the repo (even from `host-tests/`): Cargo merges 
 - `fs::auto_mount_virtual()` in `src/fs/mod.rs` (behind `#[cfg(target_os = "none")]`) creates `/dev`, `/proc`, `/tmp` on the ext2 root and mounts the three virtual filesystems. Called from `src/main.rs` immediately after `fs::mount()` succeeds.
 - Host tests: `host-tests/tests/vfs_special_tests.rs` covers all three filesystems: devfs node types/reads/writes/readdir, tmpfs create/read/write/mkdir/rmdir/unlink/rename/deferred-delete, procfs uptime/meminfo/version/self/pid-status/pid-cmdline/readdir/write-readonly.
 
+### Hard links and symbolic links (C3)
+
+- `link(oldpath, newpath)` creates a hard link: increments `i_links_count` on the source inode and inserts a new directory entry pointing to it. Directories are rejected with `EPERM`; cross-mount links return `EXDEV`.
+- `symlink(target, linkpath)` creates a symlink. Fast symlinks (target length < 60 bytes) store the target bytes in `i_block[0..15]` and set `i_blocks = 0`. Slow symlinks (≥ 60 bytes) allocate one data block. Mode is `S_IFLNK | 0o777 = 0xA1FF`.
+- `readlink(node, buf)` reads the symlink target: for fast symlinks it extracts bytes from `i_block[0..15]`; for slow symlinks it reads the first data block.
+- `free_inode_contents` guards fast symlinks: when `i_blocks == 0` and kind is `Symlink`, it zeros the blocks array and returns without calling `free_blocks_from`, preventing interpretation of target bytes as block numbers.
+- `Inode::kind()` maps `mode & 0xF000 == 0xA000` to `FileType::Symlink`. `inode_file_type()` emits `EXT2_FT_SYMLINK = 7` for symlinks. `read_dir` maps `file_type = 7` to `FileType::Symlink`.
+- `sync_raw` skips the blocks-array writeback for fast symlinks (when `i_blocks == 0`) so the in-place target bytes are not overwritten.
+- VFS symlink resolution: `Vfs::walk_path(path, follow_final)` resolves a path component by component, following symlinks iteratively up to `MAX_SYMLINK_DEPTH = 40` (returns `VfsError::Loop` on excess). Absolute symlink targets restart from root; relative targets are resolved from the symlink's directory. All path-taking `Vfs` methods route through `walk_path`.
+- `Vfs::lstat(path)` resolves all but the final component (follow_final=false), returning the symlink inode's `Stat` without following it.
+- `Vfs::readlink_path(path)` resolves all but the final component, then calls `fs.readlink(node, buf)` on the symlink inode.
+- `open_with_flags` with `O_NOFOLLOW = 0o400000`: calls `walk_path(path, false)`, then checks if the returned inode is a symlink and returns `VfsError::Loop` if so. `O_NOFOLLOW` is in `O_SUPPORTED` so `validate_open_flags` accepts it.
+- `VfsError::Loop` maps to `ELOOP = 40`. `Ext2Error::Permission` maps to `VfsError::Permission` (explicit arm before catch-all in `From<Ext2Error>`).
+- New syscalls: `SYS_LSTAT = 6`, `SYS_LINK = 86`, `SYS_SYMLINK = 88`, `SYS_READLINK = 89`.
+- Host tests: `host-tests/tests/link_tests.rs` covers hard links (create, inode sharing, link count, unlink, directory rejection, e2fsck), fast and slow symlinks (create, read, size, unlink, e2fsck), readdir kind, VFS lstat/stat/open/O_NOFOLLOW/cycle detection/readlink/cross-device link, absolute and relative symlink resolution.
+
 ### file descriptors
 
 - `src/fs/fd.rs` separates the descriptor slot from the shared open file description. `FdEntry::File` holds an `Arc<FileDescription>`; `FileDescription` owns the inode and a `SpinLock<FileState>` with the shared `offset` and status flags (`O_APPEND`, `O_NONBLOCK`). `FdTable` keeps `FD_CLOEXEC` per slot, so `dup`/`dup2`/`dup3`/`fcntl` and `fork` share one position while close-on-exec stays independent.
