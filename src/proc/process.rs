@@ -1,4 +1,5 @@
 use super::context::{self, Context, KERNEL_STACK_SIZE};
+use super::cred::{Credentials, DEFAULT_UMASK};
 use super::pid::Pid;
 use super::signal::{
     default_action, signal_wait_status, DefaultAction, SigAction, SigSet, Siginfo, Signal,
@@ -206,6 +207,8 @@ pub struct Process {
     pub exit_status: Option<ExitStatus>,
     pub wake_at: Option<u64>,
     pub name: [u8; 16],
+    pub cred: Credentials,
+    pub umask: u16,
 }
 
 impl Process {
@@ -242,6 +245,8 @@ impl Process {
             exit_status: None,
             wake_at: None,
             name: [0u8; 16],
+            cred: Credentials::root(),
+            umask: DEFAULT_UMASK,
         })
     }
 
@@ -258,6 +263,8 @@ impl Process {
         signals: SignalState,
         frame: &SyscallFrame,
         name: [u8; 16],
+        cred: Credentials,
+        umask: u16,
     ) -> Result<Self, ProcessError> {
         let (mut kernel_stack, kernel_stack_top) = Self::allocate_stack()?;
         let context = context::prepare_fork_stack(&mut kernel_stack, frame);
@@ -280,6 +287,8 @@ impl Process {
             exit_status: None,
             wake_at: None,
             name,
+            cred,
+            umask,
         })
     }
 

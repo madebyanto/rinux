@@ -13,6 +13,8 @@ use hosttest::syscall_abi::{
     SYS_RT_SIGACTION, SYS_RT_SIGPROCMASK, SYS_RT_SIGRETURN, SYS_SELECT, SYS_SETPGID, SYS_SETSID,
     SYS_STAT, SYS_SYMLINK, SYS_SYNC, SYS_TRUNCATE, SYS_UNLINK, SYS_WAITPID, SYS_WRITE,
     SYS_MOUNT, SYS_UMOUNT2, EXDEV, ENODEV, MNT_DETACH,
+    SYS_UMASK, SYS_GETUID, SYS_GETGID, SYS_SETUID, SYS_SETGID, SYS_GETEUID, SYS_GETEGID,
+    SYS_SETREUID, SYS_SETREGID,
 };
 
 #[test]
@@ -219,4 +221,26 @@ fn mount_umount_syscall_numbers() {
     assert_eq!(ENODEV, 19);
     assert_eq!(classify(SYS_MOUNT), Some(Syscall::Mount));
     assert_eq!(classify(SYS_UMOUNT2), Some(Syscall::Umount2));
+}
+
+#[test]
+fn credential_syscall_numbers() {
+    assert_eq!(SYS_UMASK, 95);
+    assert_eq!(SYS_GETUID, 102);
+    assert_eq!(SYS_GETGID, 104);
+    assert_eq!(SYS_SETUID, 105);
+    assert_eq!(SYS_SETGID, 106);
+    assert_eq!(SYS_GETEUID, 107);
+    assert_eq!(SYS_GETEGID, 108);
+    assert_eq!(SYS_SETREUID, 113);
+    assert_eq!(SYS_SETREGID, 114);
+    assert_eq!(classify(SYS_UMASK), Some(Syscall::Umask));
+    assert_eq!(classify(SYS_GETUID), Some(Syscall::GetUid));
+    assert_eq!(classify(SYS_GETGID), Some(Syscall::GetGid));
+    assert_eq!(classify(SYS_SETUID), Some(Syscall::SetUid));
+    assert_eq!(classify(SYS_SETGID), Some(Syscall::SetGid));
+    assert_eq!(classify(SYS_GETEUID), Some(Syscall::GetEuid));
+    assert_eq!(classify(SYS_GETEGID), Some(Syscall::GetEgid));
+    assert_eq!(classify(SYS_SETREUID), Some(Syscall::SetReuid));
+    assert_eq!(classify(SYS_SETREGID), Some(Syscall::SetRegid));
 }

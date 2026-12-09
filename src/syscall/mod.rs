@@ -112,6 +112,15 @@ fn dispatch(frame: &mut SyscallFrame) -> u64 {
         Some(abi::Syscall::Mount) => sys_mount(arg0, arg1, arg2, frame.r10, frame.r8),
         Some(abi::Syscall::Umount2) => sys_umount2(arg0, arg1),
         Some(abi::Syscall::Getdents64) => sys_getdents64(arg0, arg1, arg2),
+        Some(abi::Syscall::Umask) => sys_umask(arg0),
+        Some(abi::Syscall::GetUid) => sys_getuid(),
+        Some(abi::Syscall::GetGid) => sys_getgid(),
+        Some(abi::Syscall::SetUid) => sys_setuid(arg0),
+        Some(abi::Syscall::SetGid) => sys_setgid(arg0),
+        Some(abi::Syscall::GetEuid) => sys_geteuid(),
+        Some(abi::Syscall::GetEgid) => sys_getegid(),
+        Some(abi::Syscall::SetReuid) => sys_setreuid(arg0, arg1),
+        Some(abi::Syscall::SetRegid) => sys_setregid(arg0, arg1),
         None => abi::errno(abi::ENOSYS),
     }
 }
@@ -343,6 +352,7 @@ fn sys_open(path: u64, flags: u64, mode: u64) -> u64 {
     } else {
         (mode as u16) & 0o7777
     };
+    let mode = scheduler::current_apply_umask(mode);
     let special = match path.as_str() {
         "/dev/tty" => Some(FdEntry::Keyboard),
         "/dev/console" => Some(FdEntry::Console),
@@ -607,6 +617,7 @@ fn sys_mkdir(path: u64, mode: u64) -> u64 {
     } else {
         (mode as u16) & 0o7777
     };
+    let mode = scheduler::current_apply_umask(mode);
     match fs::mkdir(&path, mode) {
         Ok(_) => 0,
         Err(error) => vfs_errno(error),
@@ -1316,6 +1327,62 @@ fn sys_getsid(pid: u64) -> u64 {
     match scheduler::get_sid(target_pid) {
         Some(sid) => sid as u64,
         None => abi::errno(abi::ESRCH),
+    }
+}
+
+fn sys_umask(mask: u64) -> u64 {
+    scheduler::current_umask(Some((mask as u16) & 0o777)) as u64
+}
+
+fn sys_getuid() -> u64 {
+    scheduler::current_cred().map(|c| c.uid).unwrap_or(0) as u64
+}
+
+fn sys_getgid() -> u64 {
+    scheduler::current_cred().map(|c| c.gid).unwrap_or(0) as u64
+}
+
+fn sys_geteuid() -> u64 {
+    scheduler::current_cred().map(|c| c.euid).unwrap_or(0) as u64
+}
+
+fn sys_getegid() -> u64 {
+    scheduler::current_cred().map(|c| c.egid).unwrap_or(0) as u64
+}
+
+fn sys_setuid(uid: u64) -> u64 {
+    match scheduler::current_setuid(uid as u32) {
+        Ok(()) => 0,
+        Err(error) => signal_errno(error),
+    }
+}
+
+fn sys_setgid(gid: u64) -> u64 {
+    match scheduler::current_setgid(gid as u32) {
+        Ok(()) => 0,
+        Err(error) => signal_errno(error),
+    }
+}
+
+fn id_arg(value: u64) -> i64 {
+    if value as u32 == u32::MAX {
+        -1
+    } else {
+        (value as u32) as i64
+    }
+}
+
+fn sys_setreuid(ruid: u64, euid: u64) -> u64 {
+    match scheduler::current_setreuid(id_arg(ruid), id_arg(euid)) {
+        Ok(()) => 0,
+        Err(error) => signal_errno(error),
+    }
+}
+
+fn sys_setregid(rgid: u64, egid: u64) -> u64 {
+    match scheduler::current_setregid(id_arg(rgid), id_arg(egid)) {
+        Ok(()) => 0,
+        Err(error) => signal_errno(error),
     }
 }
 

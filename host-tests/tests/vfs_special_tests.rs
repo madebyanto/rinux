@@ -30,7 +30,7 @@ fn fake_info() -> FakeProcInfo {
         free: 100,
         total: 256,
         cur_pid: 1,
-        procs: alloc::vec![ProcEntry { pid: 1, ppid: 0, pgid: 1, sid: 1, state_char: b'R', name, vm_size_kb: 0 }],
+        procs: alloc::vec![ProcEntry { pid: 1, ppid: 0, pgid: 1, sid: 1, state_char: b'R', name, vm_size_kb: 0, uid: 0, euid: 0, gid: 0, egid: 0 }],
     }
 }
 
@@ -298,6 +298,8 @@ fn procfs_pid_status_contains_name() {
     assert!(text.contains("Name:"));
     assert!(text.contains("init"));
     assert!(text.contains("Pid:"));
+    assert!(text.contains("Uid:\t0\t0"));
+    assert!(text.contains("Gid:\t0\t0"));
 }
 
 #[test]

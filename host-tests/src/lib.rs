@@ -57,6 +57,8 @@ pub mod ata;
 pub mod tty;
 #[path = "../../src/proc/pid.rs"]
 pub mod pid;
+#[path = "../../src/proc/cred.rs"]
+pub mod cred;
 #[path = "../../src/proc/queue.rs"]
 pub mod queue;
 #[path = "../../src/proc/dispatch.rs"]

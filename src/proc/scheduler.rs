@@ -1,4 +1,5 @@
 use super::context::{self, Context};
+use super::cred::{self, CredError, Credentials, DEFAULT_UMASK};
 use super::dispatch::{self, Slot};
 use super::pid::{Pid, PidAllocator, INIT_PID};
 use super::process::{
@@ -449,7 +450,19 @@ pub fn fork_current(frame: &SyscallFrame) -> Result<Pid, ForkError> {
         let mut guard = SCHEDULER.lock();
         let scheduler = guard.as_mut().ok_or(ForkError::NoCurrent)?;
         let parent_pid = scheduler.current.ok_or(ForkError::NoCurrent)?;
-        let (address_space, vma, heap_start, heap_break, fds, signals, pgid, sid, parent_name) = {
+        let (
+            address_space,
+            vma,
+            heap_start,
+            heap_break,
+            fds,
+            signals,
+            pgid,
+            sid,
+            parent_name,
+            cred,
+            umask,
+        ) = {
             let parent = scheduler
                 .process_mut(parent_pid)
                 .ok_or(ForkError::NoCurrent)?;
@@ -467,6 +480,8 @@ pub fn fork_current(frame: &SyscallFrame) -> Result<Pid, ForkError> {
                 parent.pgid,
                 parent.sid,
                 parent.name,
+                parent.cred,
+                parent.umask,
             )
         };
         let slot = scheduler
@@ -493,6 +508,8 @@ pub fn fork_current(frame: &SyscallFrame) -> Result<Pid, ForkError> {
             signals,
             frame,
             parent_name,
+            cred,
+            umask,
         )
         .map_err(|_| ForkError::OutOfMemory)?;
         scheduler.processes[slot] = Some(process);
@@ -794,6 +811,71 @@ pub fn set_pgid(target: Pid, pgid: Pid) -> Result<(), SignalError> {
         process.pgid = pgid;
         Ok(())
     })
+}
+
+pub fn current_cred() -> Option<Credentials> {
+    cpu::without_interrupts(|| {
+        let guard = SCHEDULER.lock();
+        let scheduler = guard.as_ref()?;
+        let pid = scheduler.current?;
+        scheduler.process(pid).map(|p| p.cred)
+    })
+}
+
+fn with_current_cred<F, R>(f: F) -> Result<R, SignalError>
+where
+    F: FnOnce(&mut Credentials) -> Result<R, CredError>,
+{
+    cpu::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let scheduler = guard.as_mut().ok_or(SignalError::NotInitialized)?;
+        let pid = scheduler.current.ok_or(SignalError::NoCurrentProcess)?;
+        let process = scheduler
+            .process_mut(pid)
+            .ok_or(SignalError::NoCurrentProcess)?;
+        f(&mut process.cred).map_err(|CredError::PermissionDenied| SignalError::PermissionDenied)
+    })
+}
+
+pub fn current_setuid(new_uid: u32) -> Result<(), SignalError> {
+    with_current_cred(|cred| cred.setuid(new_uid))
+}
+
+pub fn current_setgid(new_gid: u32) -> Result<(), SignalError> {
+    with_current_cred(|cred| cred.setgid(new_gid))
+}
+
+pub fn current_setreuid(ruid: i64, euid: i64) -> Result<(), SignalError> {
+    with_current_cred(|cred| cred.setreuid(ruid, euid))
+}
+
+pub fn current_setregid(rgid: i64, egid: i64) -> Result<(), SignalError> {
+    with_current_cred(|cred| cred.setregid(rgid, egid))
+}
+
+pub fn current_umask(new_mask: Option<u16>) -> u16 {
+    cpu::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let Some(scheduler) = guard.as_mut() else {
+            return DEFAULT_UMASK;
+        };
+        let Some(pid) = scheduler.current else {
+            return DEFAULT_UMASK;
+        };
+        let Some(process) = scheduler.process_mut(pid) else {
+            return DEFAULT_UMASK;
+        };
+        let old = process.umask;
+        if let Some(mask) = new_mask {
+            process.umask = mask & 0o777;
+        }
+        old
+    })
+}
+
+pub fn current_apply_umask(mode: u16) -> u16 {
+    let umask = current_umask(None);
+    cred::apply_umask(mode, umask)
 }
 
 pub fn handle_tty_signal(signal: TtySignal) {
@@ -1796,6 +1878,10 @@ pub struct ProcessSnapshot {
     pub sid: u32,
     pub state_char: u8,
     pub name: [u8; 16],
+    pub uid: u32,
+    pub euid: u32,
+    pub gid: u32,
+    pub egid: u32,
 }
 
 pub fn list_proc_snapshots() -> alloc::vec::Vec<ProcessSnapshot> {
@@ -1821,6 +1907,10 @@ pub fn list_proc_snapshots() -> alloc::vec::Vec<ProcessSnapshot> {
                     ProcessState::Zombie => b'Z',
                 },
                 name: p.name,
+                uid: p.cred.uid,
+                euid: p.cred.euid,
+                gid: p.cred.gid,
+                egid: p.cred.egid,
             })
             .collect()
     })

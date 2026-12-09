@@ -36,6 +36,15 @@ pub const SYS_LINK: u64 = 86;
 pub const SYS_UNLINK: u64 = 87;
 pub const SYS_SYMLINK: u64 = 88;
 pub const SYS_READLINK: u64 = 89;
+pub const SYS_UMASK: u64 = 95;
+pub const SYS_GETUID: u64 = 102;
+pub const SYS_GETGID: u64 = 104;
+pub const SYS_SETUID: u64 = 105;
+pub const SYS_SETGID: u64 = 106;
+pub const SYS_GETEUID: u64 = 107;
+pub const SYS_GETEGID: u64 = 108;
+pub const SYS_SETREUID: u64 = 113;
+pub const SYS_SETREGID: u64 = 114;
 pub const SYS_SYNC: u64 = 162;
 pub const SYS_DUP3: u64 = 292;
 pub const SYS_SETPGID: u64 = 109;
@@ -183,6 +192,15 @@ pub enum Syscall {
     Mount,
     Umount2,
     Getdents64,
+    Umask,
+    GetUid,
+    GetGid,
+    SetUid,
+    SetGid,
+    GetEuid,
+    GetEgid,
+    SetReuid,
+    SetRegid,
 }
 
 pub fn classify(number: u64) -> Option<Syscall> {
@@ -234,6 +252,15 @@ pub fn classify(number: u64) -> Option<Syscall> {
         SYS_MOUNT => Some(Syscall::Mount),
         SYS_UMOUNT2 => Some(Syscall::Umount2),
         SYS_GETDENTS64 => Some(Syscall::Getdents64),
+        SYS_UMASK => Some(Syscall::Umask),
+        SYS_GETUID => Some(Syscall::GetUid),
+        SYS_GETGID => Some(Syscall::GetGid),
+        SYS_SETUID => Some(Syscall::SetUid),
+        SYS_SETGID => Some(Syscall::SetGid),
+        SYS_GETEUID => Some(Syscall::GetEuid),
+        SYS_GETEGID => Some(Syscall::GetEgid),
+        SYS_SETREUID => Some(Syscall::SetReuid),
+        SYS_SETREGID => Some(Syscall::SetRegid),
         _ => None,
     }
 }

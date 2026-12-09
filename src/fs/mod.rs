@@ -333,6 +333,10 @@ impl procfs::ProcInfo for KernelProcInfo {
                 state_char: s.state_char,
                 name: s.name,
                 vm_size_kb: 0,
+                uid: s.uid,
+                euid: s.euid,
+                gid: s.gid,
+                egid: s.egid,
             })
             .collect()
     }

@@ -11,6 +11,10 @@ pub struct ProcEntry {
     pub state_char: u8,
     pub name: [u8; 16],
     pub vm_size_kb: u64,
+    pub uid: u32,
+    pub euid: u32,
+    pub gid: u32,
+    pub egid: u32,
 }
 
 pub trait ProcInfo: Send {
@@ -87,6 +91,16 @@ impl ProcFs {
         out.push(b'\n');
         out.extend_from_slice(b"Sid:\t");
         fmt_u64(entry.sid as u64, out);
+        out.push(b'\n');
+        out.extend_from_slice(b"Uid:\t");
+        fmt_u64(entry.uid as u64, out);
+        out.push(b'\t');
+        fmt_u64(entry.euid as u64, out);
+        out.push(b'\n');
+        out.extend_from_slice(b"Gid:\t");
+        fmt_u64(entry.gid as u64, out);
+        out.push(b'\t');
+        fmt_u64(entry.egid as u64, out);
         out.push(b'\n');
         if entry.vm_size_kb > 0 {
             out.extend_from_slice(b"VmSize:\t");

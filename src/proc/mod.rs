@@ -1,4 +1,5 @@
 pub mod context;
+pub mod cred;
 pub mod dispatch;
 pub mod pid;
 pub mod process;
