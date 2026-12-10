@@ -184,6 +184,26 @@ pub trait FileSystem: Send {
         Err(VfsError::InvalidArgument)
     }
 
+    fn chmod(&mut self, node: NodeId, mode: u16) -> Result<(), VfsError> {
+        let _ = (node, mode);
+        Err(VfsError::Unsupported)
+    }
+
+    fn chown(&mut self, node: NodeId, uid: Option<u32>, gid: Option<u32>) -> Result<(), VfsError> {
+        let _ = (node, uid, gid);
+        Err(VfsError::Unsupported)
+    }
+
+    fn utimens(
+        &mut self,
+        node: NodeId,
+        atime: Option<u32>,
+        mtime: Option<u32>,
+    ) -> Result<(), VfsError> {
+        let _ = (node, atime, mtime);
+        Err(VfsError::Unsupported)
+    }
+
     fn stat(&mut self, node: NodeId) -> Result<Stat, VfsError>;
     fn read(&mut self, node: NodeId, offset: u64, buffer: &mut [u8]) -> Result<usize, VfsError>;
     fn write(&mut self, node: NodeId, offset: u64, buffer: &[u8]) -> Result<usize, VfsError>;
@@ -228,6 +248,32 @@ fn access_mask_for(flags: u32) -> u8 {
         mask |= cred::MAY_WRITE;
     }
     mask
+}
+
+fn chown_on(
+    fs: &mut Box<dyn FileSystem>,
+    node: NodeId,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    cred: &Credentials,
+) -> Result<(), VfsError> {
+    let stat = fs.stat(node)?;
+    if !cred.can_chown(stat.uid, stat.gid, uid, gid) {
+        return Err(VfsError::Access);
+    }
+    let changed_uid = uid.map(|u| u != stat.uid).unwrap_or(false);
+    let changed_gid = gid.map(|g| g != stat.gid).unwrap_or(false);
+    let sanitized_mode = cred::sanitize_chown_mode(stat.mode, changed_uid, changed_gid);
+    if sanitized_mode != stat.mode {
+        fs.chmod(node, sanitized_mode & 0o7777)?;
+    }
+    fs.chown(node, uid, gid)
+}
+
+fn can_utimens(cred: &Credentials, stat: &Stat) -> bool {
+    cred.euid == cred::ROOT_UID
+        || cred.euid == stat.uid
+        || cred.check_access(stat.mode, stat.uid, stat.gid, cred::MAY_WRITE, false)
 }
 
 pub struct Vfs {
@@ -755,6 +801,136 @@ impl Vfs {
         };
         let global = mount::encode_node(mount_id, local).map_err(|_| VfsError::Unsupported)?;
         self.truncate(global, size)
+    }
+
+    pub fn chmod(&mut self, path: &str, mode: u16, cred: &Credentials) -> Result<(), VfsError> {
+        let resolved = self.walk_path(path, true, cred)?;
+        let (mount_id, rel) = self.mount_table.resolve(&resolved).ok_or(VfsError::NotMounted)?;
+        let fs = self
+            .filesystems
+            .get_mut(&mount_id)
+            .ok_or(VfsError::NotMounted)?;
+        let node = fs.open(&rel)?;
+        let stat = fs.stat(node)?;
+        if !cred.can_chmod(stat.uid) {
+            return Err(VfsError::Access);
+        }
+        let sanitized = cred.sanitize_chmod_mode(mode, stat.gid);
+        fs.chmod(node, sanitized)
+    }
+
+    pub fn chmod_node(&mut self, node: NodeId, mode: u16, cred: &Credentials) -> Result<(), VfsError> {
+        let (mount_id, local) = mount::decode_node(node);
+        let fs = self
+            .filesystems
+            .get_mut(&mount_id)
+            .ok_or(VfsError::NotMounted)?;
+        let stat = fs.stat(local)?;
+        if !cred.can_chmod(stat.uid) {
+            return Err(VfsError::Access);
+        }
+        let sanitized = cred.sanitize_chmod_mode(mode, stat.gid);
+        fs.chmod(local, sanitized)
+    }
+
+    fn chown_at(
+        &mut self,
+        path: &str,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        cred: &Credentials,
+        follow: bool,
+    ) -> Result<(), VfsError> {
+        let resolved = self.walk_path(path, follow, cred)?;
+        let (mount_id, rel) = self.mount_table.resolve(&resolved).ok_or(VfsError::NotMounted)?;
+        let fs = self
+            .filesystems
+            .get_mut(&mount_id)
+            .ok_or(VfsError::NotMounted)?;
+        let node = fs.open(&rel)?;
+        chown_on(fs, node, uid, gid, cred)
+    }
+
+    pub fn chown(
+        &mut self,
+        path: &str,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        cred: &Credentials,
+    ) -> Result<(), VfsError> {
+        self.chown_at(path, uid, gid, cred, true)
+    }
+
+    pub fn lchown(
+        &mut self,
+        path: &str,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        cred: &Credentials,
+    ) -> Result<(), VfsError> {
+        self.chown_at(path, uid, gid, cred, false)
+    }
+
+    pub fn chown_node(
+        &mut self,
+        node: NodeId,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        cred: &Credentials,
+    ) -> Result<(), VfsError> {
+        let (mount_id, local) = mount::decode_node(node);
+        let fs = self
+            .filesystems
+            .get_mut(&mount_id)
+            .ok_or(VfsError::NotMounted)?;
+        chown_on(fs, local, uid, gid, cred)
+    }
+
+    pub fn utimens(
+        &mut self,
+        path: &str,
+        atime: Option<u32>,
+        mtime: Option<u32>,
+        cred: &Credentials,
+        follow: bool,
+    ) -> Result<(), VfsError> {
+        if atime.is_none() && mtime.is_none() {
+            return Ok(());
+        }
+        let resolved = self.walk_path(path, follow, cred)?;
+        let (mount_id, rel) = self.mount_table.resolve(&resolved).ok_or(VfsError::NotMounted)?;
+        let fs = self
+            .filesystems
+            .get_mut(&mount_id)
+            .ok_or(VfsError::NotMounted)?;
+        let node = fs.open(&rel)?;
+        let stat = fs.stat(node)?;
+        if !can_utimens(cred, &stat) {
+            return Err(VfsError::Access);
+        }
+        fs.utimens(node, atime, mtime)
+    }
+
+    pub fn utimens_node(
+        &mut self,
+        node: NodeId,
+        atime: Option<u32>,
+        mtime: Option<u32>,
+        cred: &Credentials,
+    ) -> Result<(), VfsError> {
+        if atime.is_none() && mtime.is_none() {
+            return Ok(());
+        }
+        let (mount_id, local) = mount::decode_node(node);
+        let fs = self
+            .filesystems
+            .get_mut(&mount_id)
+            .ok_or(VfsError::NotMounted)?;
+        let stat = fs.stat(local)?;
+        if !can_utimens(cred, &stat) {
+            return Err(VfsError::Access);
+        }
+        fs.utimens(local, atime, mtime)
     }
 
     pub fn sync(&mut self) -> Result<(), VfsError> {

@@ -124,6 +124,14 @@ fn dispatch(frame: &mut SyscallFrame) -> u64 {
         Some(abi::Syscall::Access) => sys_access(arg0, arg1),
         Some(abi::Syscall::Faccessat) => sys_faccessat(arg0, arg1, arg2),
         Some(abi::Syscall::Faccessat2) => sys_faccessat2(arg0, arg1, arg2, frame.r10),
+        Some(abi::Syscall::Chmod) => sys_chmod(arg0, arg1),
+        Some(abi::Syscall::Fchmod) => sys_fchmod(arg0, arg1),
+        Some(abi::Syscall::Chown) => sys_chown(arg0, arg1, arg2),
+        Some(abi::Syscall::Fchown) => sys_fchown(arg0, arg1, arg2),
+        Some(abi::Syscall::Lchown) => sys_lchown(arg0, arg1, arg2),
+        Some(abi::Syscall::Fchownat) => sys_fchownat(arg0, arg1, arg2, frame.r10, frame.r8),
+        Some(abi::Syscall::Fchmodat) => sys_fchmodat(arg0, arg1, arg2),
+        Some(abi::Syscall::Utimensat) => sys_utimensat(arg0, arg1, arg2, frame.r10),
         None => abi::errno(abi::ENOSYS),
     }
 }
@@ -1490,6 +1498,220 @@ fn sys_faccessat2(dirfd: u64, path: u64, mode: u64, flags: u64) -> u64 {
         0
     } else {
         abi::errno(abi::EACCES)
+    }
+}
+
+fn owner_arg(value: u64) -> Option<u32> {
+    if value as u32 == u32::MAX {
+        None
+    } else {
+        Some(value as u32)
+    }
+}
+
+fn current_unix_time() -> u32 {
+    (crate::arch::x86_64::pit::uptime_ms() / 1000) as u32
+}
+
+enum AtTarget {
+    Path(String),
+    Node(crate::fs::vfs::NodeId),
+}
+
+fn resolve_at(dirfd: u64, path_ptr: u64, flags: u32) -> Result<AtTarget, u64> {
+    let dirfd = dirfd as u32 as i32;
+    if path_ptr == 0 {
+        return match scheduler::current_fd_entry(dirfd as u32) {
+            Ok(FdEntry::File(file)) => Ok(AtTarget::Node(file.node)),
+            Ok(_) => Err(abi::errno(abi::EBADF)),
+            Err(error) => Err(fd_errno(error)),
+        };
+    }
+    let path = user_path(path_ptr)?;
+    if path.is_empty() && flags & abi::AT_EMPTY_PATH != 0 {
+        return match scheduler::current_fd_entry(dirfd as u32) {
+            Ok(FdEntry::File(file)) => Ok(AtTarget::Node(file.node)),
+            Ok(_) => Err(abi::errno(abi::EBADF)),
+            Err(error) => Err(fd_errno(error)),
+        };
+    }
+    if dirfd != abi::AT_FDCWD {
+        return Err(abi::errno(abi::EBADF));
+    }
+    Ok(AtTarget::Path(path))
+}
+
+fn sys_chmod(path: u64, mode: u64) -> u64 {
+    let path = match user_path(path) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    let mode = (mode as u16) & 0o7777;
+    let cred = match scheduler::current_cred() {
+        Some(cred) => cred,
+        None => return abi::errno(abi::ESRCH),
+    };
+    match fs::chmod(&path, mode, &cred) {
+        Ok(()) => 0,
+        Err(error) => vfs_errno(error),
+    }
+}
+
+fn sys_fchmod(fd: u64, mode: u64) -> u64 {
+    let node = match scheduler::current_fd_entry(fd as u32) {
+        Ok(FdEntry::File(file)) => file.node,
+        Ok(_) => return abi::errno(abi::EBADF),
+        Err(error) => return fd_errno(error),
+    };
+    let mode = (mode as u16) & 0o7777;
+    let cred = match scheduler::current_cred() {
+        Some(cred) => cred,
+        None => return abi::errno(abi::ESRCH),
+    };
+    match fs::chmod_node(node, mode, &cred) {
+        Ok(()) => 0,
+        Err(error) => vfs_errno(error),
+    }
+}
+
+fn sys_fchmodat(dirfd: u64, path: u64, mode: u64) -> u64 {
+    if dirfd as u32 as i32 != abi::AT_FDCWD {
+        return abi::errno(abi::EBADF);
+    }
+    sys_chmod(path, mode)
+}
+
+fn sys_chown(path: u64, uid: u64, gid: u64) -> u64 {
+    let path = match user_path(path) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    let cred = match scheduler::current_cred() {
+        Some(cred) => cred,
+        None => return abi::errno(abi::ESRCH),
+    };
+    match fs::chown(&path, owner_arg(uid), owner_arg(gid), &cred) {
+        Ok(()) => 0,
+        Err(error) => vfs_errno(error),
+    }
+}
+
+fn sys_lchown(path: u64, uid: u64, gid: u64) -> u64 {
+    let path = match user_path(path) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    let cred = match scheduler::current_cred() {
+        Some(cred) => cred,
+        None => return abi::errno(abi::ESRCH),
+    };
+    match fs::lchown(&path, owner_arg(uid), owner_arg(gid), &cred) {
+        Ok(()) => 0,
+        Err(error) => vfs_errno(error),
+    }
+}
+
+fn sys_fchown(fd: u64, uid: u64, gid: u64) -> u64 {
+    let node = match scheduler::current_fd_entry(fd as u32) {
+        Ok(FdEntry::File(file)) => file.node,
+        Ok(_) => return abi::errno(abi::EBADF),
+        Err(error) => return fd_errno(error),
+    };
+    let cred = match scheduler::current_cred() {
+        Some(cred) => cred,
+        None => return abi::errno(abi::ESRCH),
+    };
+    match fs::chown_node(node, owner_arg(uid), owner_arg(gid), &cred) {
+        Ok(()) => 0,
+        Err(error) => vfs_errno(error),
+    }
+}
+
+fn sys_fchownat(dirfd: u64, path: u64, uid: u64, gid: u64, flags: u64) -> u64 {
+    let flags = flags as u32;
+    if flags & !(abi::AT_SYMLINK_NOFOLLOW | abi::AT_EMPTY_PATH) != 0 {
+        return abi::errno(abi::EINVAL);
+    }
+    let uid = owner_arg(uid);
+    let gid = owner_arg(gid);
+    let cred = match scheduler::current_cred() {
+        Some(cred) => cred,
+        None => return abi::errno(abi::ESRCH),
+    };
+    match resolve_at(dirfd, path, flags) {
+        Ok(AtTarget::Node(node)) => match fs::chown_node(node, uid, gid, &cred) {
+            Ok(()) => 0,
+            Err(error) => vfs_errno(error),
+        },
+        Ok(AtTarget::Path(path)) => {
+            let result = if flags & abi::AT_SYMLINK_NOFOLLOW != 0 {
+                fs::lchown(&path, uid, gid, &cred)
+            } else {
+                fs::chown(&path, uid, gid, &cred)
+            };
+            match result {
+                Ok(()) => 0,
+                Err(error) => vfs_errno(error),
+            }
+        }
+        Err(error) => error,
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct UserTimespec {
+    sec: i64,
+    nsec: i64,
+}
+
+fn sys_utimensat(dirfd: u64, path: u64, times: u64, flags: u64) -> u64 {
+    let flags = flags as u32;
+    if flags & !(abi::AT_SYMLINK_NOFOLLOW | abi::AT_EMPTY_PATH) != 0 {
+        return abi::errno(abi::EINVAL);
+    }
+    let (atime, mtime) = if times == 0 {
+        (Some(current_unix_time()), Some(current_unix_time()))
+    } else {
+        if !scheduler::current_user_readable(times as usize, size_of::<[UserTimespec; 2]>()) {
+            return abi::errno(abi::EFAULT);
+        }
+        let raw = unsafe { core::ptr::read_unaligned(times as *const [UserTimespec; 2]) };
+        let converted = match (convert_timespec(raw[0]), convert_timespec(raw[1])) {
+            (Ok(a), Ok(m)) => (a, m),
+            (Err(e), _) | (_, Err(e)) => return e,
+        };
+        converted
+    };
+    let cred = match scheduler::current_cred() {
+        Some(cred) => cred,
+        None => return abi::errno(abi::ESRCH),
+    };
+    match resolve_at(dirfd, path, flags) {
+        Ok(AtTarget::Node(node)) => match fs::utimens_node(node, atime, mtime, &cred) {
+            Ok(()) => 0,
+            Err(error) => vfs_errno(error),
+        },
+        Ok(AtTarget::Path(path)) => {
+            let follow = flags & abi::AT_SYMLINK_NOFOLLOW == 0;
+            match fs::utimens(&path, atime, mtime, &cred, follow) {
+                Ok(()) => 0,
+                Err(error) => vfs_errno(error),
+            }
+        }
+        Err(error) => error,
+    }
+}
+
+fn convert_timespec(ts: UserTimespec) -> Result<Option<u32>, u64> {
+    if ts.nsec == abi::UTIME_OMIT {
+        Ok(None)
+    } else if ts.nsec == abi::UTIME_NOW {
+        Ok(Some(current_unix_time()))
+    } else if ts.nsec < 0 || ts.nsec > 999_999_999 || ts.sec < 0 {
+        Err(abi::errno(abi::EINVAL))
+    } else {
+        Ok(Some(ts.sec as u32))
     }
 }
 

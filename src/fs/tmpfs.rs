@@ -20,6 +20,8 @@ struct TmpInode {
     parent: InodeId,
     nlink: u32,
     unlinked: bool,
+    atime: u32,
+    mtime: u32,
 }
 
 pub struct TmpFs {
@@ -44,6 +46,8 @@ impl TmpFs {
             parent: ROOT_INO,
             nlink: 2,
             unlinked: false,
+            atime: 0,
+            mtime: 0,
         });
         Self { inodes, next_id: 2 }
     }
@@ -73,6 +77,11 @@ impl TmpFs {
         if segs.is_empty() { return Err(VfsError::InvalidPath); }
         let parent_ino = self.walk(&segs[..segs.len() - 1])?;
         Ok((parent_ino, segs.last().unwrap().as_str()))
+    }
+
+    #[allow(dead_code)]
+    pub fn times(&self, node: NodeId) -> Option<(u32, u32)> {
+        self.inodes.get(&node).map(|inode| (inode.atime, inode.mtime))
     }
 }
 
@@ -121,6 +130,8 @@ impl FileSystem for TmpFs {
                     parent: parent_ino,
                     nlink: 1,
                     unlinked: false,
+                    atime: 0,
+                    mtime: 0,
                 });
                 self.inodes.get_mut(&parent_ino).unwrap().entries.push((name, ino));
                 Ok(ino)
@@ -139,6 +150,39 @@ impl FileSystem for TmpFs {
             uid: inode.uid,
             gid: inode.gid,
         })
+    }
+
+    fn chmod(&mut self, node: NodeId, mode: u16) -> Result<(), VfsError> {
+        let inode = self.inodes.get_mut(&node).ok_or(VfsError::NotFound)?;
+        inode.mode = mode & 0o7777;
+        Ok(())
+    }
+
+    fn chown(&mut self, node: NodeId, uid: Option<u32>, gid: Option<u32>) -> Result<(), VfsError> {
+        let inode = self.inodes.get_mut(&node).ok_or(VfsError::NotFound)?;
+        if let Some(uid) = uid {
+            inode.uid = uid;
+        }
+        if let Some(gid) = gid {
+            inode.gid = gid;
+        }
+        Ok(())
+    }
+
+    fn utimens(
+        &mut self,
+        node: NodeId,
+        atime: Option<u32>,
+        mtime: Option<u32>,
+    ) -> Result<(), VfsError> {
+        let inode = self.inodes.get_mut(&node).ok_or(VfsError::NotFound)?;
+        if let Some(atime) = atime {
+            inode.atime = atime;
+        }
+        if let Some(mtime) = mtime {
+            inode.mtime = mtime;
+        }
+        Ok(())
     }
 
     fn read(&mut self, node: NodeId, offset: u64, buffer: &mut [u8]) -> Result<usize, VfsError> {
@@ -218,6 +262,8 @@ impl FileSystem for TmpFs {
             parent: parent_ino,
             nlink: 2,
             unlinked: false,
+            atime: 0,
+            mtime: 0,
         });
         self.inodes.get_mut(&parent_ino).unwrap().entries.push((name_owned, ino));
         Ok(ino)

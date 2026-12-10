@@ -651,6 +651,58 @@ impl<D: BlockDevice> Ext2<D> {
         Ok(self.read_inode(node)?.links_count())
     }
 
+    pub fn inode_times(&mut self, node: NodeId) -> Result<(u32, u32), Ext2Error> {
+        let inode = self.read_inode(node)?;
+        Ok((inode.atime(), inode.mtime()))
+    }
+
+    pub fn chmod_inode(&mut self, node: NodeId, mode: u16) -> Result<(), Ext2Error> {
+        self.require_writable()?;
+        let mut inode = self.read_inode(node)?;
+        let file_type = inode.mode & 0xF000;
+        inode.set_mode(file_type | (mode & 0o7777));
+        inode.set_ctime(self.now());
+        self.write_inode(&mut inode)?;
+        self.device.flush()
+    }
+
+    pub fn chown_inode(
+        &mut self,
+        node: NodeId,
+        uid: Option<u32>,
+        gid: Option<u32>,
+    ) -> Result<(), Ext2Error> {
+        self.require_writable()?;
+        let mut inode = self.read_inode(node)?;
+        if let Some(uid) = uid {
+            inode.set_uid(uid);
+        }
+        if let Some(gid) = gid {
+            inode.set_gid(gid);
+        }
+        inode.set_ctime(self.now());
+        self.write_inode(&mut inode)?;
+        self.device.flush()
+    }
+
+    pub fn utimens_inode(
+        &mut self,
+        node: NodeId,
+        atime: Option<u32>,
+        mtime: Option<u32>,
+    ) -> Result<(), Ext2Error> {
+        self.require_writable()?;
+        let mut inode = self.read_inode(node)?;
+        if let Some(atime) = atime {
+            inode.set_atime(atime);
+        }
+        if let Some(mtime) = mtime {
+            inode.set_mtime(mtime);
+        }
+        self.write_inode(&mut inode)?;
+        self.device.flush()
+    }
+
     /// Resolve `path`, creating the final component when `O_CREAT` is set.
     pub fn open_flags(
         &mut self,
@@ -2329,6 +2381,23 @@ impl<D: BlockDevice + Send> FileSystem for Ext2<D> {
 
     fn readlink(&mut self, node: NodeId, buf: &mut [u8]) -> Result<usize, VfsError> {
         Ext2::read_symlink(self, node, buf).map_err(VfsError::from)
+    }
+
+    fn chmod(&mut self, node: NodeId, mode: u16) -> Result<(), VfsError> {
+        Ext2::chmod_inode(self, node, mode).map_err(VfsError::from)
+    }
+
+    fn chown(&mut self, node: NodeId, uid: Option<u32>, gid: Option<u32>) -> Result<(), VfsError> {
+        Ext2::chown_inode(self, node, uid, gid).map_err(VfsError::from)
+    }
+
+    fn utimens(
+        &mut self,
+        node: NodeId,
+        atime: Option<u32>,
+        mtime: Option<u32>,
+    ) -> Result<(), VfsError> {
+        Ext2::utimens_inode(self, node, atime, mtime).map_err(VfsError::from)
     }
 
     fn readdir(

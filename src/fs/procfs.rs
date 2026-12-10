@@ -252,6 +252,23 @@ impl FileSystem for ProcFs {
         }
     }
 
+    fn chmod(&mut self, _node: NodeId, _mode: u16) -> Result<(), VfsError> {
+        Err(VfsError::ReadOnly)
+    }
+
+    fn chown(&mut self, _node: NodeId, _uid: Option<u32>, _gid: Option<u32>) -> Result<(), VfsError> {
+        Err(VfsError::ReadOnly)
+    }
+
+    fn utimens(
+        &mut self,
+        _node: NodeId,
+        _atime: Option<u32>,
+        _mtime: Option<u32>,
+    ) -> Result<(), VfsError> {
+        Err(VfsError::ReadOnly)
+    }
+
     fn mkdir(&mut self, _path: &str, _mode: u16, _owner: (u32, u32)) -> Result<NodeId, VfsError> {
         Err(VfsError::ReadOnly)
     }

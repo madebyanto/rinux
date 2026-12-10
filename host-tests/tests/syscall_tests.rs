@@ -17,6 +17,8 @@ use hosttest::syscall_abi::{
     SYS_SETREUID, SYS_SETREGID,
     SYS_ACCESS, SYS_FACCESSAT, SYS_FACCESSAT2, F_OK, X_OK, W_OK, R_OK, AT_FDCWD,
     AT_SYMLINK_NOFOLLOW, AT_EACCESS, EACCES,
+    SYS_CHMOD, SYS_FCHMOD, SYS_CHOWN, SYS_FCHOWN, SYS_LCHOWN, SYS_FCHOWNAT, SYS_FCHMODAT,
+    SYS_UTIMENSAT, AT_EMPTY_PATH, UTIME_NOW, UTIME_OMIT,
 };
 
 #[test]
@@ -263,4 +265,27 @@ fn access_syscall_numbers() {
     assert_eq!(classify(SYS_ACCESS), Some(Syscall::Access));
     assert_eq!(classify(SYS_FACCESSAT), Some(Syscall::Faccessat));
     assert_eq!(classify(SYS_FACCESSAT2), Some(Syscall::Faccessat2));
+}
+
+#[test]
+fn metadata_syscall_numbers() {
+    assert_eq!(SYS_CHMOD, 90);
+    assert_eq!(SYS_FCHMOD, 91);
+    assert_eq!(SYS_CHOWN, 92);
+    assert_eq!(SYS_FCHOWN, 93);
+    assert_eq!(SYS_LCHOWN, 94);
+    assert_eq!(SYS_FCHOWNAT, 260);
+    assert_eq!(SYS_FCHMODAT, 268);
+    assert_eq!(SYS_UTIMENSAT, 280);
+    assert_eq!(AT_EMPTY_PATH, 0x1000);
+    assert_eq!(UTIME_NOW, (1 << 30) - 1);
+    assert_eq!(UTIME_OMIT, (1 << 30) - 2);
+    assert_eq!(classify(SYS_CHMOD), Some(Syscall::Chmod));
+    assert_eq!(classify(SYS_FCHMOD), Some(Syscall::Fchmod));
+    assert_eq!(classify(SYS_CHOWN), Some(Syscall::Chown));
+    assert_eq!(classify(SYS_FCHOWN), Some(Syscall::Fchown));
+    assert_eq!(classify(SYS_LCHOWN), Some(Syscall::Lchown));
+    assert_eq!(classify(SYS_FCHOWNAT), Some(Syscall::Fchownat));
+    assert_eq!(classify(SYS_FCHMODAT), Some(Syscall::Fchmodat));
+    assert_eq!(classify(SYS_UTIMENSAT), Some(Syscall::Utimensat));
 }

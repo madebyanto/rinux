@@ -169,8 +169,57 @@ impl Credentials {
             self.sgid = owner_gid;
         }
     }
+
+    pub fn can_chmod(&self, owner_uid: u32) -> bool {
+        self.euid == ROOT_UID || self.euid == owner_uid
+    }
+
+    pub fn sanitize_chmod_mode(&self, new_mode: u16, owner_gid: u32) -> u16 {
+        let mut mode = new_mode & 0o7777;
+        if self.euid != ROOT_UID && self.egid != owner_gid {
+            mode &= !S_ISGID;
+        }
+        mode
+    }
+
+    pub fn can_chown(
+        &self,
+        owner_uid: u32,
+        owner_gid: u32,
+        new_uid: Option<u32>,
+        new_gid: Option<u32>,
+    ) -> bool {
+        if self.euid == ROOT_UID {
+            return true;
+        }
+        if self.euid != owner_uid {
+            return false;
+        }
+        if let Some(uid) = new_uid {
+            if uid != owner_uid {
+                return false;
+            }
+        }
+        if let Some(gid) = new_gid {
+            if gid != owner_gid && gid != self.egid {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 pub fn apply_umask(mode: u16, umask: u16) -> u16 {
     mode & !umask
+}
+
+pub fn sanitize_chown_mode(mode: u16, changed_uid: bool, changed_gid: bool) -> u16 {
+    let mut mode = mode;
+    if changed_uid || changed_gid {
+        mode &= !S_ISUID;
+        if mode & 0o010 != 0 {
+            mode &= !S_ISGID;
+        }
+    }
+    mode
 }

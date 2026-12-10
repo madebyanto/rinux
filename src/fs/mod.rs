@@ -203,6 +203,59 @@ pub fn truncate_path(path: &str, size: u64, cred: &Credentials) -> Result<(), Vf
     vfs.truncate_path(path, size, cred)
 }
 
+pub fn chmod(path: &str, mode: u16, cred: &Credentials) -> Result<(), VfsError> {
+    let mut guard = VFS.lock();
+    let vfs = guard.as_mut().ok_or(VfsError::NotMounted)?;
+    vfs.chmod(path, mode, cred)
+}
+
+pub fn chmod_node(node: NodeId, mode: u16, cred: &Credentials) -> Result<(), VfsError> {
+    let mut guard = VFS.lock();
+    let vfs = guard.as_mut().ok_or(VfsError::NotMounted)?;
+    vfs.chmod_node(node, mode, cred)
+}
+
+pub fn chown(path: &str, uid: Option<u32>, gid: Option<u32>, cred: &Credentials) -> Result<(), VfsError> {
+    let mut guard = VFS.lock();
+    let vfs = guard.as_mut().ok_or(VfsError::NotMounted)?;
+    vfs.chown(path, uid, gid, cred)
+}
+
+pub fn lchown(path: &str, uid: Option<u32>, gid: Option<u32>, cred: &Credentials) -> Result<(), VfsError> {
+    let mut guard = VFS.lock();
+    let vfs = guard.as_mut().ok_or(VfsError::NotMounted)?;
+    vfs.lchown(path, uid, gid, cred)
+}
+
+pub fn chown_node(node: NodeId, uid: Option<u32>, gid: Option<u32>, cred: &Credentials) -> Result<(), VfsError> {
+    let mut guard = VFS.lock();
+    let vfs = guard.as_mut().ok_or(VfsError::NotMounted)?;
+    vfs.chown_node(node, uid, gid, cred)
+}
+
+pub fn utimens(
+    path: &str,
+    atime: Option<u32>,
+    mtime: Option<u32>,
+    cred: &Credentials,
+    follow: bool,
+) -> Result<(), VfsError> {
+    let mut guard = VFS.lock();
+    let vfs = guard.as_mut().ok_or(VfsError::NotMounted)?;
+    vfs.utimens(path, atime, mtime, cred, follow)
+}
+
+pub fn utimens_node(
+    node: NodeId,
+    atime: Option<u32>,
+    mtime: Option<u32>,
+    cred: &Credentials,
+) -> Result<(), VfsError> {
+    let mut guard = VFS.lock();
+    let vfs = guard.as_mut().ok_or(VfsError::NotMounted)?;
+    vfs.utimens_node(node, atime, mtime, cred)
+}
+
 pub fn mkdir(path: &str, mode: u16, cred: &Credentials) -> Result<NodeId, VfsError> {
     let mut guard = VFS.lock();
     let vfs = guard.as_mut().ok_or(VfsError::NotMounted)?;

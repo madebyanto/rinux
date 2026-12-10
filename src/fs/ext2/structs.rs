@@ -455,8 +455,16 @@ impl Inode {
         Ok(())
     }
 
+    pub(crate) fn atime(&self) -> u32 {
+        u32_at(&self.raw, 8)
+    }
+
     pub(crate) fn set_atime(&mut self, time: u32) {
         put_u32(&mut self.raw, 8, time);
+    }
+
+    pub(crate) fn mtime(&self) -> u32 {
+        u32_at(&self.raw, 16)
     }
 
     pub(crate) fn set_mtime(&mut self, time: u32) {

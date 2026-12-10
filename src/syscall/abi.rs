@@ -32,6 +32,11 @@ pub const SYS_KILL: u64 = 62;
 pub const SYS_FCNTL: u64 = 72;
 pub const SYS_TRUNCATE: u64 = 76;
 pub const SYS_FTRUNCATE: u64 = 77;
+pub const SYS_CHMOD: u64 = 90;
+pub const SYS_FCHMOD: u64 = 91;
+pub const SYS_CHOWN: u64 = 92;
+pub const SYS_FCHOWN: u64 = 93;
+pub const SYS_LCHOWN: u64 = 94;
 pub const SYS_RENAME: u64 = 82;
 pub const SYS_MKDIR: u64 = 83;
 pub const SYS_RMDIR: u64 = 84;
@@ -40,6 +45,9 @@ pub const SYS_UNLINK: u64 = 87;
 pub const SYS_SYMLINK: u64 = 88;
 pub const SYS_READLINK: u64 = 89;
 pub const SYS_UMASK: u64 = 95;
+pub const SYS_FCHOWNAT: u64 = 260;
+pub const SYS_FCHMODAT: u64 = 268;
+pub const SYS_UTIMENSAT: u64 = 280;
 pub const SYS_GETUID: u64 = 102;
 pub const SYS_GETGID: u64 = 104;
 pub const SYS_SETUID: u64 = 105;
@@ -70,6 +78,10 @@ pub const R_OK: u32 = 4;
 pub const AT_FDCWD: i32 = -100;
 pub const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
 pub const AT_EACCESS: u32 = 0x200;
+pub const AT_EMPTY_PATH: u32 = 0x1000;
+
+pub const UTIME_NOW: i64 = (1 << 30) - 1;
+pub const UTIME_OMIT: i64 = (1 << 30) - 2;
 
 pub const EPERM: i64 = 1;
 pub const ENOENT: i64 = 2;
@@ -216,6 +228,14 @@ pub enum Syscall {
     Access,
     Faccessat,
     Faccessat2,
+    Chmod,
+    Fchmod,
+    Chown,
+    Fchown,
+    Lchown,
+    Fchownat,
+    Fchmodat,
+    Utimensat,
 }
 
 pub fn classify(number: u64) -> Option<Syscall> {
@@ -279,6 +299,14 @@ pub fn classify(number: u64) -> Option<Syscall> {
         SYS_ACCESS => Some(Syscall::Access),
         SYS_FACCESSAT => Some(Syscall::Faccessat),
         SYS_FACCESSAT2 => Some(Syscall::Faccessat2),
+        SYS_CHMOD => Some(Syscall::Chmod),
+        SYS_FCHMOD => Some(Syscall::Fchmod),
+        SYS_CHOWN => Some(Syscall::Chown),
+        SYS_FCHOWN => Some(Syscall::Fchown),
+        SYS_LCHOWN => Some(Syscall::Lchown),
+        SYS_FCHOWNAT => Some(Syscall::Fchownat),
+        SYS_FCHMODAT => Some(Syscall::Fchmodat),
+        SYS_UTIMENSAT => Some(Syscall::Utimensat),
         _ => None,
     }
 }
