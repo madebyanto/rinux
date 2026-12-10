@@ -74,6 +74,14 @@ pub mod signal;
 pub mod uaccess;
 #[path = "../../src/mm/vma.rs"]
 pub mod vma;
+#[path = "../../src/mm/user_memory.rs"]
+pub mod user_memory;
+#[path = "../../src/proc/thread.rs"]
+pub mod thread;
+pub mod mm {
+    pub use crate::address_space;
+    pub use crate::user_memory;
+}
 #[path = "../../src/syscall/abi.rs"]
 pub mod syscall_abi;
 #[path = "../../src/arch/x86_64/descriptor.rs"]

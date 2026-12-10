@@ -202,10 +202,7 @@ impl FdTable {
         self.flags[2] = 0;
     }
 
-    /// Table with every descriptor closed.
-    ///
-    /// Used when a process exits: the descriptor table is dropped immediately
-    /// while the process stays behind as a zombie.
+    #[allow(dead_code)]
     pub const fn empty() -> Self {
         Self {
             entries: [

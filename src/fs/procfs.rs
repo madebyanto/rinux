@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 #[derive(Clone)]
 pub struct ProcEntry {
     pub pid: u32,
+    pub tgid: u32,
     pub ppid: u32,
     pub pgid: u32,
     pub sid: u32,
@@ -79,6 +80,9 @@ impl ProcFs {
         out.push(b'\n');
         out.extend_from_slice(b"State:\t");
         out.push(entry.state_char);
+        out.push(b'\n');
+        out.extend_from_slice(b"Tgid:\t");
+        fmt_u64(entry.tgid as u64, out);
         out.push(b'\n');
         out.extend_from_slice(b"Pid:\t");
         fmt_u64(entry.pid as u64, out);
@@ -305,7 +309,8 @@ impl ProcFs {
             }
             n => {
                 let proc_idx = (n as usize) - 2 - STATIC_ENTRIES.len();
-                let procs = self.info.list_processes();
+                let mut procs = self.info.list_processes();
+                procs.retain(|entry| entry.pid == entry.tgid);
                 if proc_idx >= procs.len() { return Ok(None); }
                 let pid = procs[proc_idx].pid;
                 cursor.offset += 1;

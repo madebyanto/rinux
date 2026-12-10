@@ -26,6 +26,10 @@ pub const SYS_DUP2: u64 = 33;
 pub const SYS_FORK: u64 = 57;
 pub const SYS_EXECVE: u64 = 59;
 pub const SYS_GETPID: u64 = 39;
+pub const SYS_ARCH_PRCTL: u64 = 158;
+pub const SYS_GETTID: u64 = 186;
+pub const ARCH_SET_FS: u64 = 0x1002;
+pub const ARCH_GET_FS: u64 = 0x1003;
 pub const SYS_EXIT: u64 = 60;
 pub const SYS_WAITPID: u64 = 61;
 pub const SYS_KILL: u64 = 62;
@@ -236,6 +240,8 @@ pub enum Syscall {
     Fchownat,
     Fchmodat,
     Utimensat,
+    ArchPrctl,
+    GetTid,
 }
 
 pub fn classify(number: u64) -> Option<Syscall> {
@@ -307,6 +313,8 @@ pub fn classify(number: u64) -> Option<Syscall> {
         SYS_FCHOWNAT => Some(Syscall::Fchownat),
         SYS_FCHMODAT => Some(Syscall::Fchmodat),
         SYS_UTIMENSAT => Some(Syscall::Utimensat),
+        SYS_ARCH_PRCTL => Some(Syscall::ArchPrctl),
+        SYS_GETTID => Some(Syscall::GetTid),
         _ => None,
     }
 }

@@ -78,6 +78,7 @@ pub fn invlpg(address: usize) {
 }
 
 const IA32_EFER: u32 = 0xC000_0080;
+const IA32_FS_BASE: u32 = 0xC000_0100;
 const EFER_NXE: u64 = 1 << 11;
 
 unsafe fn read_msr(msr: u32) -> u64 {
@@ -103,6 +104,14 @@ unsafe fn write_msr(msr: u32, value: u64) {
         in("edx") high,
         options(nomem, nostack, preserves_flags)
     );
+}
+
+pub fn read_fs_base() -> u64 {
+    unsafe { read_msr(IA32_FS_BASE) }
+}
+
+pub fn write_fs_base(address: u64) {
+    unsafe { write_msr(IA32_FS_BASE, address) }
 }
 
 pub fn enable_nxe() {

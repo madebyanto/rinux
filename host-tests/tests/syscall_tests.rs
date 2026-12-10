@@ -19,6 +19,7 @@ use hosttest::syscall_abi::{
     AT_SYMLINK_NOFOLLOW, AT_EACCESS, EACCES,
     SYS_CHMOD, SYS_FCHMOD, SYS_CHOWN, SYS_FCHOWN, SYS_LCHOWN, SYS_FCHOWNAT, SYS_FCHMODAT,
     SYS_UTIMENSAT, AT_EMPTY_PATH, UTIME_NOW, UTIME_OMIT,
+    SYS_ARCH_PRCTL, SYS_GETTID, ARCH_SET_FS, ARCH_GET_FS,
 };
 
 #[test]
@@ -288,4 +289,14 @@ fn metadata_syscall_numbers() {
     assert_eq!(classify(SYS_FCHOWNAT), Some(Syscall::Fchownat));
     assert_eq!(classify(SYS_FCHMODAT), Some(Syscall::Fchmodat));
     assert_eq!(classify(SYS_UTIMENSAT), Some(Syscall::Utimensat));
+}
+
+#[test]
+fn classifies_thread_syscalls() {
+    assert_eq!(SYS_ARCH_PRCTL, 158);
+    assert_eq!(SYS_GETTID, 186);
+    assert_eq!(ARCH_SET_FS, 0x1002);
+    assert_eq!(ARCH_GET_FS, 0x1003);
+    assert_eq!(classify(SYS_ARCH_PRCTL), Some(Syscall::ArchPrctl));
+    assert_eq!(classify(SYS_GETTID), Some(Syscall::GetTid));
 }

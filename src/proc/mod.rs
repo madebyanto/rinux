@@ -7,5 +7,6 @@ pub mod queue;
 pub mod reap;
 pub mod scheduler;
 pub mod signal;
+pub mod thread;
 pub mod wait;
 pub mod wait_queue;

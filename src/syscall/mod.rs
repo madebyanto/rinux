@@ -16,12 +16,13 @@ use crate::fs::pipe::{self, PipeDirection};
 use crate::fs::poll;
 use crate::fs::vfs::{File, FileType, VfsError};
 use crate::mm::uaccess;
+use crate::mm::user_memory::MapError;
 use crate::mm::vma;
-use crate::proc::process::MapError;
 use crate::proc::scheduler::{self, ForkError, SchedulerError, SignalError, WaitResult};
 use crate::proc::signal::{
     self, SigAction, SigSet, Signal, SignalFrame, StackRange,
 };
+use crate::proc::thread;
 use crate::proc::wait::WaitTarget;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -84,6 +85,8 @@ fn dispatch(frame: &mut SyscallFrame) -> u64 {
         Some(abi::Syscall::Dup3) => sys_dup3(arg0, arg1, arg2),
         Some(abi::Syscall::Fcntl) => sys_fcntl(arg0, arg1, arg2),
         Some(abi::Syscall::GetPid) => sys_getpid(),
+        Some(abi::Syscall::GetTid) => sys_gettid(),
+        Some(abi::Syscall::ArchPrctl) => sys_arch_prctl(arg0, arg1),
         Some(abi::Syscall::Fork) => sys_fork(frame),
         Some(abi::Syscall::Execve) => sys_execve(frame, arg0, arg1, arg2),
         Some(abi::Syscall::WaitPid) => sys_waitpid(arg0, arg1, arg2),
@@ -870,6 +873,7 @@ fn sys_fork(frame: &SyscallFrame) -> u64 {
 /// and VFS open counts released afterwards, so neither destructor runs while
 /// that lock is held.
 fn close_cloexec_for_exec() {
+    scheduler::unshare_current_files();
     let removed = match scheduler::take_cloexec_fds() {
         Ok(removed) => removed,
         Err(_) => return,
@@ -997,9 +1001,39 @@ fn sys_waitpid(pid: u64, status: u64, options: u64) -> u64 {
 }
 
 fn sys_getpid() -> u64 {
+    match scheduler::current_tgid() {
+        Some(tgid) => tgid as u64,
+        None => abi::errno(abi::ESRCH),
+    }
+}
+
+fn sys_gettid() -> u64 {
     match scheduler::current_pid() {
         Some(pid) => pid as u64,
         None => abi::errno(abi::ESRCH),
+    }
+}
+
+fn sys_arch_prctl(code: u64, address: u64) -> u64 {
+    match code as u32 as u64 {
+        abi::ARCH_SET_FS => {
+            if !thread::valid_user_fs_base(address) {
+                return abi::errno(abi::EPERM);
+            }
+            match scheduler::current_set_fs_base(address) {
+                Ok(()) => 0,
+                Err(error) => scheduler_errno(error),
+            }
+        }
+        abi::ARCH_GET_FS => {
+            if !scheduler::current_user_writable(address as usize, size_of::<u64>()) {
+                return abi::errno(abi::EFAULT);
+            }
+            let base = cpu::read_fs_base();
+            unsafe { core::ptr::write_unaligned(address as *mut u64, base) };
+            0
+        }
+        _ => abi::errno(abi::EINVAL),
     }
 }
 

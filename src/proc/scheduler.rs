@@ -3,7 +3,7 @@ use super::cred::{self, CredError, Credentials, DEFAULT_UMASK};
 use super::dispatch::{self, Slot};
 use super::pid::{Pid, PidAllocator, INIT_PID};
 use super::process::{
-    ExitStatus, InterruptedSyscall, MapError, Process, ProcessState, SignalState, TaskEntry,
+    ExitStatus, InterruptedSyscall, Process, ProcessState, SignalState, TaskEntry,
 };
 use super::queue::{ReadyQueue, MAX_PROCESSES};
 use super::reap::ReapList;
@@ -11,6 +11,7 @@ use super::signal::{
     self, handler_mask, DefaultAction, SigAction, SigSet, Siginfo, Signal, SignalFrame, StackRange,
     MAX_SIGNAL_DEPTH, SIGNAL_FRAME_CONTEXT_OFFSET, SIGNAL_FRAME_INFO_OFFSET,
 };
+use super::thread::{self, Resources, SharedFiles, Sharing};
 use super::wait::WaitTarget;
 use super::wait_queue::{PidQueue, QueueError};
 use crate::arch::x86_64::cpu;
@@ -21,6 +22,7 @@ use crate::drivers::tty::{TtySignal, TtyState};
 use crate::fs::fd::{DupOutcome, FdEntry, FdError, FdFlags, FdTable, FileDescription};
 use crate::fs::pipe::PipeDirection;
 use crate::mm::address_space::AddressSpace;
+use crate::mm::user_memory::{MapError, SharedMemory, UserMemory};
 use crate::mm::vma::{self, FaultKind, VmAccess, VmMap};
 use crate::mm::{paging, uaccess};
 use crate::sync::SpinLock;
@@ -202,11 +204,8 @@ impl Scheduler {
     /// left for the delivery path to prune.
     fn interrupting_signal(&self, pid: Pid) -> Option<Signal> {
         let process = self.process(pid)?;
-        signal::next_interrupting(
-            process.signals.pending,
-            process.signals.blocked,
-            &process.signals.actions,
-        )
+        let actions = process.actions.lock();
+        signal::next_interrupting(process.signals.pending, process.signals.blocked, &actions)
     }
 
     fn process(&self, pid: Pid) -> Option<&Process> {
@@ -240,8 +239,10 @@ impl Scheduler {
             .ok_or(SignalError::NoSuchProcess)?;
         process.signals.pending.insert(signal);
         process.signals.pending_info[signal.index()] = info;
-        let wake =
-            process.state == ProcessState::Blocked && process.signals.needs_delivery(signal);
+        let wake = process.state == ProcessState::Blocked
+            && process
+                .signals
+                .needs_delivery(signal, &process.actions.lock());
         if wake {
             self.wake_for_signal(target);
         }
@@ -439,91 +440,54 @@ pub fn spawn_init(entry: TaskEntry) -> Result<Pid, SpawnError> {
 }
 
 pub fn fork_current(frame: &SyscallFrame) -> Result<Pid, ForkError> {
+    cpu::without_interrupts(|| fork_with_interrupts_disabled(frame))
+}
+
+struct ForkParent {
+    pid: Pid,
+    resources: Resources,
+    signals: SignalState,
+    pgid: Pid,
+    sid: Pid,
+    name: [u8; 16],
+    cred: Credentials,
+    umask: u16,
+}
+
+fn fork_parent() -> Option<ForkParent> {
+    current_process_value(|process| {
+        Some(ForkParent {
+            pid: process.pid,
+            resources: Resources {
+                memory: process.memory.clone()?,
+                files: process.files.clone()?,
+                actions: process.actions.clone(),
+            },
+            signals: SignalState::forked(&process.signals),
+            pgid: process.pgid,
+            sid: process.sid,
+            name: process.name,
+            cred: process.cred,
+            umask: process.umask,
+        })
+    })
+    .flatten()
+}
+
+fn fork_with_interrupts_disabled(frame: &SyscallFrame) -> Result<Pid, ForkError> {
+    let parent = fork_parent().ok_or(ForkError::NoCurrent)?;
+    let resources = parent
+        .resources
+        .derive(Sharing::FORK)
+        .map_err(|_| ForkError::OutOfMemory)?;
     // Mirror the parent's open inodes for the child before it can be scheduled.
     // The VFS lock must not be taken while holding the scheduler lock.
-    let inherited = current_file_nodes()?;
+    let inherited = resources.files.lock().file_nodes();
     for node in &inherited {
         let _ = crate::fs::retain_node(*node);
     }
-    let mut discarded: Option<Process> = None;
-    let result = cpu::without_interrupts(|| {
-        let mut guard = SCHEDULER.lock();
-        let scheduler = guard.as_mut().ok_or(ForkError::NoCurrent)?;
-        let parent_pid = scheduler.current.ok_or(ForkError::NoCurrent)?;
-        let (
-            address_space,
-            vma,
-            heap_start,
-            heap_break,
-            fds,
-            signals,
-            pgid,
-            sid,
-            parent_name,
-            cred,
-            umask,
-        ) = {
-            let parent = scheduler
-                .process_mut(parent_pid)
-                .ok_or(ForkError::NoCurrent)?;
-            let address_space = parent
-                .address_space
-                .clone_user()
-                .map_err(|_| ForkError::OutOfMemory)?;
-            (
-                address_space,
-                parent.vma.clone(),
-                parent.heap_start,
-                parent.heap_break,
-                parent.fds.clone(),
-                SignalState::forked(&parent.signals),
-                parent.pgid,
-                parent.sid,
-                parent.name,
-                parent.cred,
-                parent.umask,
-            )
-        };
-        let slot = scheduler
-            .processes
-            .iter()
-            .position(|process| process.is_none())
-            .ok_or(ForkError::NoFreeSlot)?;
-        let pid = match scheduler.pids.allocate() {
-            Ok(pid) => pid,
-            Err(_) => {
-                return Err(ForkError::PidExhausted);
-            }
-        };
-        let process = Process::new_fork(
-            pid,
-            parent_pid,
-            pgid,
-            sid,
-            address_space,
-            vma,
-            heap_start,
-            heap_break,
-            fds,
-            signals,
-            frame,
-            parent_name,
-            cred,
-            umask,
-        )
-        .map_err(|_| ForkError::OutOfMemory)?;
-        scheduler.processes[slot] = Some(process);
-        if scheduler.ready.push(pid).is_err() {
-            // The child inherited pipe endpoints; detach and drop it outside
-            // the scheduler lock.
-            discarded = scheduler.processes[slot].take();
-            return Err(ForkError::QueueFull);
-        }
-        Ok(pid)
-    });
-    drop(discarded);
+    let result = insert_child(parent, resources, frame);
     if result.is_err() {
-        // The child never came to life; drop the references taken for it.
         for node in inherited {
             let _ = crate::fs::close_node(node);
         }
@@ -531,26 +495,97 @@ pub fn fork_current(frame: &SyscallFrame) -> Result<Pid, ForkError> {
     result
 }
 
-/// Attempts to resolve a COW write fault for the running process.
-///
-/// Called from the page-fault entry path; the scheduler lock also protects the
-/// current address space from being torn down while the leaf is rewritten.
-pub fn resolve_cow_fault(virt_addr: usize) -> bool {
-    cpu::without_interrupts(|| {
+fn insert_child(
+    parent: ForkParent,
+    resources: Resources,
+    frame: &SyscallFrame,
+) -> Result<Pid, ForkError> {
+    let (slot, pid) = {
         let mut guard = SCHEDULER.lock();
-        let Some(scheduler) = guard.as_mut() else {
-            return false;
-        };
-        let Some(pid) = scheduler.current else {
-            return false;
-        };
-        match scheduler.process_mut(pid) {
-            Some(process) if process.address_space.root() == paging::active_root() => {
-                process.address_space.handle_cow_fault(virt_addr).is_ok()
-            }
-            _ => false,
+        let scheduler = guard.as_mut().ok_or(ForkError::NoCurrent)?;
+        let slot = scheduler
+            .processes
+            .iter()
+            .position(|process| process.is_none())
+            .ok_or(ForkError::NoFreeSlot)?;
+        let pid = scheduler
+            .pids
+            .allocate()
+            .map_err(|_| ForkError::PidExhausted)?;
+        (slot, pid)
+    };
+    let process = Process::new_fork(
+        pid,
+        parent.pid,
+        parent.pgid,
+        parent.sid,
+        resources,
+        cpu::read_fs_base(),
+        parent.signals,
+        frame,
+        parent.name,
+        parent.cred,
+        parent.umask,
+    )
+    .map_err(|_| ForkError::OutOfMemory)?;
+    let discarded = {
+        let mut guard = SCHEDULER.lock();
+        let scheduler = guard.as_mut().ok_or(ForkError::NoCurrent)?;
+        scheduler.processes[slot] = Some(process);
+        if scheduler.ready.push(pid).is_err() {
+            scheduler.processes[slot].take()
+        } else {
+            None
         }
+    };
+    if discarded.is_some() {
+        return Err(ForkError::QueueFull);
+    }
+    Ok(pid)
+}
+
+fn current_process_value<T>(read: impl FnOnce(&Process) -> T) -> Option<T> {
+    cpu::without_interrupts(|| {
+        let guard = SCHEDULER.lock();
+        let scheduler = guard.as_ref()?;
+        let pid = scheduler.current?;
+        scheduler.process(pid).map(read)
     })
+}
+
+fn current_memory() -> Option<Arc<SharedMemory>> {
+    current_process_value(|process| process.memory.clone()).flatten()
+}
+
+fn current_files() -> Option<SharedFiles> {
+    current_process_value(|process| process.files.clone()).flatten()
+}
+
+fn with_current_memory<T>(operation: impl FnOnce(&mut UserMemory) -> T) -> Option<T> {
+    cpu::without_interrupts(|| {
+        let memory = current_memory()?;
+        let mut state = memory.lock();
+        Some(operation(&mut state))
+    })
+}
+
+fn with_current_files<T>(
+    operation: impl FnOnce(&mut FdTable) -> Result<T, FdError>,
+) -> Result<T, FdError> {
+    cpu::without_interrupts(|| {
+        let files = current_files().ok_or(FdError::NoProcess)?;
+        let mut table = files.lock();
+        operation(&mut table)
+    })
+}
+
+/// Attempts to resolve a COW write fault for the running process.
+pub fn resolve_cow_fault(virt_addr: usize) -> bool {
+    with_current_memory(|memory| {
+        memory.address_space.root() == paging::active_root()
+            && memory.address_space.handle_cow_fault(virt_addr).is_ok()
+    })
+    .unwrap_or(false)
 }
 
 /// Attempts to resolve a not-present user fault by demand paging.
@@ -560,32 +595,23 @@ pub fn resolve_cow_fault(virt_addr: usize) -> bool {
 /// unmapped addresses and for protection violations, leaving them to the
 /// signal path.
 pub fn resolve_demand_fault(virt_addr: usize, access: VmAccess) -> bool {
-    cpu::without_interrupts(|| {
-        let mut guard = SCHEDULER.lock();
-        let Some(scheduler) = guard.as_mut() else {
-            return false;
-        };
-        let Some(pid) = scheduler.current else {
-            return false;
-        };
-        let Some(process) = scheduler.process_mut(pid) else {
-            return false;
-        };
-        if process.address_space.root() != paging::active_root() {
+    with_current_memory(|memory| {
+        if memory.address_space.root() != paging::active_root() {
             return false;
         }
-        if process.vma.fault_kind(virt_addr, access) != FaultKind::Demand {
+        if memory.vma.fault_kind(virt_addr, access) != FaultKind::Demand {
             return false;
         }
-        let Some(area) = process.vma.find(virt_addr) else {
+        let Some(area) = memory.vma.find(virt_addr) else {
             return false;
         };
         let page = vma::page_align_down(virt_addr);
-        process
+        memory
             .address_space
-            .map_zeroed_user(page, Process::page_flags(area.prot))
+            .map_zeroed_user(page, UserMemory::page_flags(area.prot))
             .is_ok()
     })
+    .unwrap_or(false)
 }
 
 /// Classifies an unresolved user page fault against the current VMA map.
@@ -593,17 +619,7 @@ pub fn resolve_demand_fault(virt_addr: usize, access: VmAccess) -> bool {
 /// `None` means there is no current process (the caller then keeps the CPU's
 /// own present bit). Used to distinguish `SEGV_MAPERR` from `SEGV_ACCERR`.
 pub fn classify_page_fault(address: usize, access: VmAccess) -> Option<FaultKind> {
-    cpu::without_interrupts(|| {
-        let guard = SCHEDULER.lock();
-        let scheduler = guard.as_ref()?;
-        let pid = scheduler.current?;
-        let process = scheduler
-            .processes
-            .iter()
-            .flatten()
-            .find(|process| process.pid == pid)?;
-        Some(process.vma.fault_kind(address, access))
-    })
+    with_current_memory(|memory| memory.vma.fault_kind(address, access))
 }
 
 /// Queues `signal` for `target`, waking it when the signal needs service.
@@ -779,9 +795,10 @@ pub fn set_current_sid() -> Result<Pid, SignalError> {
         let process = scheduler
             .process_mut(pid)
             .ok_or(SignalError::NoCurrentProcess)?;
-        process.pgid = pid;
-        process.sid = pid;
-        Ok(pid)
+        let tgid = process.tgid;
+        process.pgid = tgid;
+        process.sid = tgid;
+        Ok(tgid)
     })
 }
 
@@ -939,8 +956,9 @@ pub fn install_signal_action(
         let process = scheduler
             .process_mut(pid)
             .ok_or(SignalError::NoCurrentProcess)?;
-        let previous = process.signals.actions[signal.index()];
-        process.signals.actions[signal.index()] = action;
+        let mut actions = process.actions.lock();
+        let previous = actions[signal.index()];
+        actions[signal.index()] = action;
         Ok(previous)
     })
 }
@@ -959,7 +977,8 @@ pub fn signal_action(signal: Signal) -> Result<SigAction, SignalError> {
         let process = scheduler
             .process(pid)
             .ok_or(SignalError::NoCurrentProcess)?;
-        Ok(process.signals.actions[signal.index()])
+        let action = process.actions.lock()[signal.index()];
+        Ok(action)
     })
 }
 
@@ -1015,12 +1034,9 @@ pub fn reset_signals_for_exec() -> Result<(), SignalError> {
         let process = scheduler
             .process_mut(pid)
             .ok_or(SignalError::NoCurrentProcess)?;
+        let reset = thread::reset_actions_for_exec(&process.actions.lock());
+        process.actions = thread::new_actions(reset);
         let signals = &mut process.signals;
-        for action in signals.actions.iter_mut() {
-            if action.is_caught() {
-                *action = SigAction::DEFAULT;
-            }
-        }
         signals.pending = SigSet::EMPTY;
         signals.pending_info.fill(Siginfo::EMPTY);
         signals.depth = 0;
@@ -1060,6 +1076,7 @@ fn plan_delivery() -> Option<DeliveryPlan> {
         let pid = scheduler.current?;
         let process = scheduler.process_mut(pid)?;
         let signals = &mut process.signals;
+        let actions = process.actions.lock();
         // `interrupted_syscall` describes only the current syscall return, so
         // clear it on every attempt: a stale record must never make a later
         // delivery restart an unrelated syscall (for example on the iretq
@@ -1069,9 +1086,9 @@ fn plan_delivery() -> Option<DeliveryPlan> {
         let signal = signal::next_deliverable(
             &mut signals.pending,
             signals.blocked,
-            &signals.actions,
+            &actions,
         )?;
-        let action = signals.actions[signal.index()];
+        let action = actions[signal.index()];
         if !action.is_caught() || signals.depth >= MAX_SIGNAL_DEPTH {
             return Some(DeliveryPlan::Fatal(signal));
         }
@@ -1197,7 +1214,7 @@ fn commit_delivery(plan: &HandlerPlan) {
         signals.depth = signals.depth.saturating_add(1);
         signals.blocked = handler_mask(plan.blocked, plan.action, plan.signal);
         if plan.action.resets_on_entry() {
-            signals.actions[plan.signal.index()] = SigAction::DEFAULT;
+            process.actions.lock()[plan.signal.index()] = SigAction::DEFAULT;
         }
     });
 }
@@ -1259,17 +1276,7 @@ pub fn current_pid() -> Option<Pid> {
 /// or the unchanged old break when the request is rejected. Errors only mean
 /// that there is no current process to ask.
 pub fn current_brk(requested: usize) -> Result<usize, SchedulerError> {
-    cpu::without_interrupts(|| {
-        let mut guard = SCHEDULER.lock();
-        let scheduler = guard.as_mut().ok_or(SchedulerError::NotInitialized)?;
-        let pid = scheduler
-            .current
-            .ok_or(SchedulerError::NoCurrentProcess)?;
-        let process = scheduler
-            .process_mut(pid)
-            .ok_or(SchedulerError::NoCurrentProcess)?;
-        Ok(process.brk(requested))
-    })
+    with_current_memory(|memory| memory.brk(requested)).ok_or(SchedulerError::NoCurrentProcess)
 }
 
 /// Installs an anonymous mapping on the running process.
@@ -1279,29 +1286,20 @@ pub fn current_mmap(
     prot: u32,
     flags: u32,
 ) -> Result<usize, MapError> {
-    current_process_mut(|process| process.mmap(address, length, prot, flags))
+    with_current_memory(|memory| memory.mmap(address, length, prot, flags))
+        .unwrap_or(Err(MapError::Invalid))
 }
 
 /// Removes a mapping from the running process.
 pub fn current_munmap(address: usize, length: usize) -> Result<(), MapError> {
-    current_process_mut(|process| process.munmap(address, length))
+    with_current_memory(|memory| memory.munmap(address, length))
+        .unwrap_or(Err(MapError::Invalid))
 }
 
 /// Changes the protection of a mapping on the running process.
 pub fn current_mprotect(address: usize, length: usize, prot: u32) -> Result<(), MapError> {
-    current_process_mut(|process| process.mprotect(address, length, prot))
-}
-
-fn current_process_mut<T>(
-    operation: impl FnOnce(&mut Process) -> Result<T, MapError>,
-) -> Result<T, MapError> {
-    cpu::without_interrupts(|| {
-        let mut guard = SCHEDULER.lock();
-        let scheduler = guard.as_mut().ok_or(MapError::Invalid)?;
-        let pid = scheduler.current.ok_or(MapError::Invalid)?;
-        let process = scheduler.process_mut(pid).ok_or(MapError::Invalid)?;
-        operation(process)
-    })
+    with_current_memory(|memory| memory.mprotect(address, length, prot))
+        .unwrap_or(Err(MapError::Invalid))
 }
 
 /// Whether the running process's VMA map allows `[address, address + length)`
@@ -1310,20 +1308,10 @@ fn current_process_mut<T>(
 /// Falls back to the fixed user layout when no process is current (kernel
 /// threads and host tests), so the legacy helpers keep behaving as before.
 pub fn current_user_allows(address: usize, length: usize, access: VmAccess) -> bool {
-    let mapped = cpu::without_interrupts(|| {
-        let guard = SCHEDULER.lock();
-        let scheduler = guard.as_ref()?;
-        let pid = scheduler.current?;
-        let process = scheduler
-            .processes
-            .iter()
-            .flatten()
-            .find(|process| process.pid == pid)?;
-        Some(match access {
-            VmAccess::Read => uaccess::readable(&process.vma, address, length),
-            VmAccess::Write => uaccess::writable(&process.vma, address, length),
-            VmAccess::Execute => uaccess::executable(&process.vma, address, length),
-        })
+    let mapped = with_current_memory(|memory| match access {
+        VmAccess::Read => uaccess::readable(&memory.vma, address, length),
+        VmAccess::Write => uaccess::writable(&memory.vma, address, length),
+        VmAccess::Execute => uaccess::executable(&memory.vma, address, length),
     });
     match mapped {
         Some(allowed) => allowed,
@@ -1355,65 +1343,29 @@ pub fn current_user_executable(address: usize, length: usize) -> bool {
 
 /// Installs fd 0/1/2 for the running process.
 pub fn current_install_fd(entry: FdEntry) -> Result<u32, FdError> {
-    cpu::without_interrupts(|| {
-        let mut guard = SCHEDULER.lock();
-        let scheduler = guard.as_mut().ok_or(FdError::NoProcess)?;
-        let pid = scheduler.current.ok_or(FdError::NoProcess)?;
-        let process = scheduler.process_mut(pid).ok_or(FdError::NoProcess)?;
-        process.fds.install(entry)
-    })
+    with_current_files(|files| files.install(entry))
 }
 
 pub fn init_current_stdio() -> Result<(), SchedulerError> {
-    cpu::without_interrupts(|| {
-        let mut guard = SCHEDULER.lock();
-        let scheduler = guard.as_mut().ok_or(SchedulerError::NotInitialized)?;
-        let pid = scheduler
-            .current
-            .ok_or(SchedulerError::NoCurrentProcess)?;
-        let process = scheduler
-            .process_mut(pid)
-            .ok_or(SchedulerError::NoCurrentProcess)?;
-        process.fds.init_stdio();
+    with_current_files(|files| {
+        files.init_stdio();
         Ok(())
     })
+    .map_err(|_| SchedulerError::NoCurrentProcess)
 }
 
 pub fn current_fd_entry(fd: u32) -> Result<FdEntry, FdError> {
-    cpu::without_interrupts(|| {
-        let guard = SCHEDULER.lock();
-        let scheduler = guard.as_ref().ok_or(FdError::NoProcess)?;
-        let pid = scheduler.current.ok_or(FdError::NoProcess)?;
-        let process = scheduler
-            .processes
-            .iter()
-            .flatten()
-            .find(|process| process.pid == pid)
-            .ok_or(FdError::NoProcess)?;
-        process.fds.entry(fd)
-    })
+    with_current_files(|files| files.entry(fd))
 }
 
 pub fn current_open_fd(node: u32, flags: u32) -> Result<u32, FdError> {
-    cpu::without_interrupts(|| {
-        let mut guard = SCHEDULER.lock();
-        let scheduler = guard.as_mut().ok_or(FdError::NoProcess)?;
-        let pid = scheduler.current.ok_or(FdError::NoProcess)?;
-        let process = scheduler.process_mut(pid).ok_or(FdError::NoProcess)?;
-        process.fds.open_file(node, flags)
-    })
+    with_current_files(|files| files.open_file(node, flags))
 }
 
 /// Closes `fd` and returns the inode when it was a file descriptor, so the
 /// caller can release the VFS open count (and any deferred unlink).
 pub fn current_close_fd(fd: u32) -> Result<Option<u32>, FdError> {
-    let removed = cpu::without_interrupts(|| {
-        let mut guard = SCHEDULER.lock();
-        let scheduler = guard.as_mut().ok_or(FdError::NoProcess)?;
-        let pid = scheduler.current.ok_or(FdError::NoProcess)?;
-        let process = scheduler.process_mut(pid).ok_or(FdError::NoProcess)?;
-        process.fds.close(fd)
-    })?;
+    let removed = with_current_files(|files| files.close(fd))?;
     let node = match &removed {
         FdEntry::File(file) => Some(file.node),
         _ => None,
@@ -1422,18 +1374,6 @@ pub fn current_close_fd(fd: u32) -> Result<Option<u32>, FdError> {
     // scheduler lock again. Never run that destructor under the lock.
     drop(removed);
     Ok(node)
-}
-
-/// Inodes of every open file descriptor of the running process. `fork`
-/// duplicates these counts for the child.
-fn current_file_nodes() -> Result<alloc::vec::Vec<u32>, ForkError> {
-    cpu::without_interrupts(|| {
-        let guard = SCHEDULER.lock();
-        let scheduler = guard.as_ref().ok_or(ForkError::NoCurrent)?;
-        let pid = scheduler.current.ok_or(ForkError::NoCurrent)?;
-        let process = scheduler.process(pid).ok_or(ForkError::NoCurrent)?;
-        Ok(process.fds.file_nodes())
-    })
 }
 
 /// Installs both ends of a new pipe and returns their descriptors.
@@ -1446,22 +1386,17 @@ pub fn current_install_pipe(
     write: &Arc<crate::fs::pipe::PipeEnd>,
 ) -> Result<(u32, u32), FdError> {
     let mut rollback: Option<FdEntry> = None;
-    let result = cpu::without_interrupts(|| {
-        let mut guard = SCHEDULER.lock();
-        let scheduler = guard.as_mut().ok_or(FdError::NoProcess)?;
-        let pid = scheduler.current.ok_or(FdError::NoProcess)?;
-        let process = scheduler.process_mut(pid).ok_or(FdError::NoProcess)?;
-        if process.fds.free_count() < 2 {
+    let result = with_current_files(|files| {
+        if files.free_count() < 2 {
             return Err(FdError::NoFreeFd);
         }
-        let read_fd = process
-            .fds
+        let read_fd = files
             .install(FdEntry::Pipe(read.clone()))
             .map_err(|_| FdError::NoFreeFd)?;
-        let write_fd = match process.fds.install(FdEntry::Pipe(write.clone())) {
+        let write_fd = match files.install(FdEntry::Pipe(write.clone())) {
             Ok(fd) => fd,
             Err(_) => {
-                rollback = process.fds.take(read_fd).ok();
+                rollback = files.take(read_fd).ok();
                 return Err(FdError::NoFreeFd);
             }
         };
@@ -1477,26 +1412,14 @@ pub fn current_install_pipe(
 /// open count is raised after the scheduler lock is released; `retain_node`
 /// takes the VFS lock.
 pub fn current_dup_lowest(oldfd: u32, min: u32, flags: FdFlags) -> Result<DupOutcome, FdError> {
-    let outcome = cpu::without_interrupts(|| {
-        let mut guard = SCHEDULER.lock();
-        let scheduler = guard.as_mut().ok_or(FdError::NoProcess)?;
-        let pid = scheduler.current.ok_or(FdError::NoProcess)?;
-        let process = scheduler.process_mut(pid).ok_or(FdError::NoProcess)?;
-        process.fds.duplicate_lowest(oldfd, min, flags)
-    })?;
+    let outcome = with_current_files(|files| files.duplicate_lowest(oldfd, min, flags))?;
     retain_dup_node(&outcome);
     Ok(outcome)
 }
 
 /// Duplicates `oldfd` to exactly `newfd`, replacing an open `newfd`.
 pub fn current_dup_to(oldfd: u32, newfd: u32, flags: FdFlags) -> Result<DupOutcome, FdError> {
-    let outcome = cpu::without_interrupts(|| {
-        let mut guard = SCHEDULER.lock();
-        let scheduler = guard.as_mut().ok_or(FdError::NoProcess)?;
-        let pid = scheduler.current.ok_or(FdError::NoProcess)?;
-        let process = scheduler.process_mut(pid).ok_or(FdError::NoProcess)?;
-        process.fds.duplicate_to(oldfd, newfd, flags)
-    })?;
+    let outcome = with_current_files(|files| files.duplicate_to(oldfd, newfd, flags))?;
     retain_dup_node(&outcome);
     Ok(outcome)
 }
@@ -1508,34 +1431,16 @@ fn retain_dup_node(outcome: &DupOutcome) {
 }
 
 pub fn current_fd_flags(fd: u32) -> Result<FdFlags, FdError> {
-    cpu::without_interrupts(|| {
-        let guard = SCHEDULER.lock();
-        let scheduler = guard.as_ref().ok_or(FdError::NoProcess)?;
-        let pid = scheduler.current.ok_or(FdError::NoProcess)?;
-        let process = scheduler.process(pid).ok_or(FdError::NoProcess)?;
-        process.fds.fd_flags(fd)
-    })
+    with_current_files(|files| files.fd_flags(fd))
 }
 
 pub fn current_set_fd_flags(fd: u32, flags: FdFlags) -> Result<(), FdError> {
-    cpu::without_interrupts(|| {
-        let mut guard = SCHEDULER.lock();
-        let scheduler = guard.as_mut().ok_or(FdError::NoProcess)?;
-        let pid = scheduler.current.ok_or(FdError::NoProcess)?;
-        let process = scheduler.process_mut(pid).ok_or(FdError::NoProcess)?;
-        process.fds.set_fd_flags(fd, flags)
-    })
+    with_current_files(|files| files.set_fd_flags(fd, flags))
 }
 
 /// The shared open file description behind `fd`, if it is a file.
 pub fn current_file_description(fd: u32) -> Result<Arc<FileDescription>, FdError> {
-    cpu::without_interrupts(|| {
-        let guard = SCHEDULER.lock();
-        let scheduler = guard.as_ref().ok_or(FdError::NoProcess)?;
-        let pid = scheduler.current.ok_or(FdError::NoProcess)?;
-        let process = scheduler.process(pid).ok_or(FdError::NoProcess)?;
-        process.fds.file_description(fd)
-    })
+    with_current_files(|files| files.file_description(fd))
 }
 
 /// Detaches every `FD_CLOEXEC` descriptor for `execve`.
@@ -1543,13 +1448,43 @@ pub fn current_file_description(fd: u32) -> Result<Arc<FileDescription>, FdError
 /// The entries are returned after the scheduler lock is released so that pipe
 /// endpoint destructors can re-enter the scheduler while they wake peers.
 pub fn take_cloexec_fds() -> Result<alloc::vec::Vec<FdEntry>, FdError> {
+    with_current_files(|files| Ok(files.take_cloexec()))
+}
+
+pub fn unshare_current_files() {
     cpu::without_interrupts(|| {
-        let mut guard = SCHEDULER.lock();
-        let scheduler = guard.as_mut().ok_or(FdError::NoProcess)?;
-        let pid = scheduler.current.ok_or(FdError::NoProcess)?;
-        let process = scheduler.process_mut(pid).ok_or(FdError::NoProcess)?;
-        Ok(process.fds.take_cloexec())
-    })
+        let Some(shared) = current_files() else {
+            return;
+        };
+        if Arc::strong_count(&shared) <= 2 {
+            return;
+        }
+        let private = thread::copy_files(&shared);
+        let nodes = private.lock().file_nodes();
+        for node in nodes {
+            let _ = crate::fs::retain_node(node);
+        }
+        let replaced = {
+            let mut guard = SCHEDULER.lock();
+            guard.as_mut().and_then(|scheduler| {
+                let pid = scheduler.current?;
+                scheduler.process_mut(pid)?.files.replace(private)
+            })
+        };
+        drop(replaced);
+        release_file_table(shared);
+    });
+}
+
+fn release_file_table(files: SharedFiles) {
+    let Some(table) = thread::release_files(files) else {
+        return;
+    };
+    let nodes = table.file_nodes();
+    drop(table);
+    for node in nodes {
+        let _ = crate::fs::close_node(node);
+    }
 }
 
 /// Installs a freshly loaded executable's memory image on the running process.
@@ -1562,7 +1497,10 @@ pub fn replace_image(
     vma: VmMap,
     heap_start: usize,
     heap_break: usize,
-) -> Result<AddressSpace, SchedulerError> {
+) -> Result<Option<Arc<SharedMemory>>, SchedulerError> {
+    let memory = Arc::new(SharedMemory::new(UserMemory::new(
+        new, vma, heap_start, heap_break,
+    )));
     cpu::without_interrupts(|| {
         let mut guard = SCHEDULER.lock();
         let scheduler = guard.as_mut().ok_or(SchedulerError::NotInitialized)?;
@@ -1570,11 +1508,28 @@ pub fn replace_image(
         let process = scheduler
             .process_mut(pid)
             .ok_or(SchedulerError::NoCurrentProcess)?;
-        process.vma = vma;
-        process.heap_start = heap_start;
-        process.heap_break = heap_break;
-        Ok(core::mem::replace(&mut process.address_space, new))
+        process.fs_base = 0;
+        cpu::write_fs_base(0);
+        Ok(process.memory.replace(memory))
     })
+}
+
+pub fn current_set_fs_base(address: u64) -> Result<(), SchedulerError> {
+    cpu::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let scheduler = guard.as_mut().ok_or(SchedulerError::NotInitialized)?;
+        let pid = scheduler.current.ok_or(SchedulerError::NoCurrentProcess)?;
+        let process = scheduler
+            .process_mut(pid)
+            .ok_or(SchedulerError::NoCurrentProcess)?;
+        process.fs_base = address;
+        cpu::write_fs_base(address);
+        Ok(())
+    })
+}
+
+pub fn current_tgid() -> Option<Pid> {
+    current_process_value(|process| process.tgid)
 }
 
 pub fn try_wait(target: WaitTarget) -> WaitResult {
@@ -1883,6 +1838,7 @@ pub fn take_saved_sigmask() -> Option<SigSet> {
 
 pub struct ProcessSnapshot {
     pub pid: u32,
+    pub tgid: u32,
     pub ppid: u32,
     pub pgid: u32,
     pub sid: u32,
@@ -1907,6 +1863,7 @@ pub fn list_proc_snapshots() -> alloc::vec::Vec<ProcessSnapshot> {
             .filter(|p| p.state != ProcessState::Zombie)
             .map(|p| ProcessSnapshot {
                 pid: p.pid,
+                tgid: p.tgid,
                 ppid: p.parent.unwrap_or(0),
                 pgid: p.pgid,
                 sid: p.sid,
@@ -1958,7 +1915,8 @@ fn exit_current_status(status: ExitStatus) -> ! {
     // writer is gone, even if the parent has not called `waitpid` yet.
     // Detach the table here and drop it below, outside the scheduler lock,
     // because a pipe endpoint destructor wakes peers through that same lock.
-    let mut orphaned_fds: Option<FdTable> = None;
+    let mut orphaned_files: Option<SharedFiles> = None;
+    let mut orphaned_memory: Option<Arc<SharedMemory>> = None;
     {
         let mut guard = SCHEDULER.lock();
         if let Some(scheduler) = guard.as_mut() {
@@ -1976,17 +1934,13 @@ fn exit_current_status(status: ExitStatus) -> ! {
                     Some(process) => {
                         process.state = ProcessState::Zombie;
                         process.exit_status = Some(status);
-                        orphaned_fds = Some(core::mem::replace(
-                            &mut process.fds,
-                            FdTable::empty(),
-                        ));
                         // A zombie only needs its kernel stack, PID and exit
                         // status until the parent reaps it. Returning the user
                         // frames now keeps a long-lived unreaped child from
                         // pinning its whole address space; shared COW pages
                         // keep the references held by other processes.
-                        process.address_space.release_user_mappings();
-                        process.vma = VmMap::new();
+                        orphaned_files = process.files.take();
+                        orphaned_memory = process.memory.take();
                         process.parent
                     }
                     None => None,
@@ -2031,16 +1985,10 @@ fn exit_current_status(status: ExitStatus) -> ! {
     }
     // Pipe endpoints (and any other owned descriptors) are released here,
     // where waking blocked peers cannot re-enter a held scheduler lock.
-    let released_nodes = orphaned_fds
-        .as_ref()
-        .map(|fds| fds.file_nodes())
-        .unwrap_or_default();
-    drop(orphaned_fds);
-    // Closing the descriptors may finish a deferred unlink. The VFS lock is
-    // taken only after the scheduler lock has been released.
-    for node in released_nodes {
-        let _ = crate::fs::close_node(node);
+    if let Some(files) = orphaned_files {
+        release_file_table(files);
     }
+    drop(orphaned_memory);
     match status {
         ExitStatus::Exited(code) => crate::kprintln!("process exited with code {}", code),
         ExitStatus::Signaled(signal) => {
@@ -2118,7 +2066,7 @@ impl dispatch::Tasks for ProcessTasks<'_> {
 
 fn schedule() {
     reap_processes();
-    let (old_context, new_context, next_top, next_root) = {
+    let (old_context, new_context, next_top, next_root, next_fs_base) = {
         let mut guard = SCHEDULER.lock();
         let Some(scheduler) = guard.as_mut() else {
             return;
@@ -2132,33 +2080,38 @@ fn schedule() {
 
         let old_context = match switch.from {
             Slot::Task(pid) => match scheduler.process_mut(pid) {
-                Some(process) => core::ptr::addr_of_mut!(process.context),
+                Some(process) => {
+                    process.fs_base = cpu::read_fs_base();
+                    core::ptr::addr_of_mut!(process.context)
+                }
                 None => core::ptr::addr_of_mut!(scheduler.idle_context),
             },
             Slot::Idle => core::ptr::addr_of_mut!(scheduler.idle_context),
         };
 
-        let (new_context, next_top, next_root) = match switch.to {
-            Slot::Task(pid) => match scheduler.process_mut(pid) {
-                Some(process) => (
-                    core::ptr::addr_of_mut!(process.context),
-                    process.kernel_stack_top,
-                    process.address_space.root(),
-                ),
-                None => (
-                    core::ptr::addr_of_mut!(scheduler.idle_context),
-                    scheduler.idle_stack_top,
-                    paging::kernel_root(),
-                ),
-            },
-            Slot::Idle => (
+        let next = match switch.to {
+            Slot::Task(pid) => scheduler.process_mut(pid),
+            Slot::Idle => None,
+        };
+        let (new_context, next_top, next_root, next_fs_base) = match next {
+            Some(process) => (
+                core::ptr::addr_of_mut!(process.context),
+                process.kernel_stack_top,
+                process
+                    .memory
+                    .as_ref()
+                    .map_or_else(paging::kernel_root, |memory| memory.root()),
+                process.fs_base,
+            ),
+            None => (
                 core::ptr::addr_of_mut!(scheduler.idle_context),
                 scheduler.idle_stack_top,
                 paging::kernel_root(),
+                0,
             ),
         };
 
-        (old_context, new_context, next_top, next_root)
+        (old_context, new_context, next_top, next_root, next_fs_base)
     };
 
     gdt::set_rsp0(next_top);
@@ -2170,6 +2123,8 @@ fn schedule() {
     if next_root != paging::active_root() {
         cpu::write_cr3(next_root);
     }
+
+    cpu::write_fs_base(next_fs_base);
 
     unsafe { context::switch(old_context, new_context) };
 }

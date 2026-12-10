@@ -370,7 +370,7 @@ impl procfs::ProcInfo for KernelProcInfo {
     }
 
     fn current_pid(&self) -> u32 {
-        crate::proc::scheduler::current_pid().unwrap_or(0)
+        crate::proc::scheduler::current_tgid().unwrap_or(0)
     }
 
     fn list_processes(&self) -> alloc::vec::Vec<procfs::ProcEntry> {
@@ -378,6 +378,7 @@ impl procfs::ProcInfo for KernelProcInfo {
             .into_iter()
             .map(|s| procfs::ProcEntry {
                 pid: s.pid,
+                tgid: s.tgid,
                 ppid: s.ppid,
                 pgid: s.pgid,
                 sid: s.sid,

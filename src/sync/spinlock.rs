@@ -19,6 +19,10 @@ impl<T> SpinLock<T> {
         }
     }
 
+    pub fn into_inner(self) -> T {
+        self.value.into_inner()
+    }
+
     pub fn lock(&self) -> SpinLockGuard<'_, T> {
         while self
             .locked
