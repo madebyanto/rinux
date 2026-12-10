@@ -59,6 +59,9 @@ pub mod tty;
 pub mod pid;
 #[path = "../../src/proc/cred.rs"]
 pub mod cred;
+pub mod proc {
+    pub use crate::cred;
+}
 #[path = "../../src/proc/queue.rs"]
 pub mod queue;
 #[path = "../../src/proc/dispatch.rs"]

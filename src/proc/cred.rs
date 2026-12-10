@@ -1,6 +1,14 @@
 pub const ROOT_UID: u32 = 0;
 pub const DEFAULT_UMASK: u16 = 0o022;
 
+pub const MAY_EXEC: u8 = 1;
+pub const MAY_WRITE: u8 = 2;
+pub const MAY_READ: u8 = 4;
+
+pub const S_ISUID: u16 = 0o4000;
+pub const S_ISGID: u16 = 0o2000;
+pub const S_ISVTX: u16 = 0o1000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CredError {
     PermissionDenied,
@@ -110,6 +118,56 @@ impl Credentials {
             self.sgid = self.egid;
         }
         Ok(())
+    }
+
+    pub fn check_access(
+        &self,
+        mode: u16,
+        owner_uid: u32,
+        owner_gid: u32,
+        mask: u8,
+        use_real_ids: bool,
+    ) -> bool {
+        if mask == 0 {
+            return true;
+        }
+        let (actor_uid, actor_gid) = if use_real_ids {
+            (self.uid, self.gid)
+        } else {
+            (self.euid, self.egid)
+        };
+        if actor_uid == ROOT_UID {
+            if mask & MAY_EXEC != 0 && mode & 0o111 == 0 {
+                return false;
+            }
+            return true;
+        }
+        let perm = if actor_uid == owner_uid {
+            (mode >> 6) & 0o7
+        } else if actor_gid == owner_gid {
+            (mode >> 3) & 0o7
+        } else {
+            mode & 0o7
+        };
+        (perm as u8 & mask) == mask
+    }
+
+    pub fn can_delete_in_sticky_dir(&self, dir_mode: u16, dir_uid: u32, entry_uid: u32) -> bool {
+        if dir_mode & S_ISVTX == 0 {
+            return true;
+        }
+        self.euid == ROOT_UID || self.euid == dir_uid || self.euid == entry_uid
+    }
+
+    pub fn apply_exec_bits(&mut self, mode: u16, owner_uid: u32, owner_gid: u32) {
+        if mode & S_ISUID != 0 {
+            self.euid = owner_uid;
+            self.suid = owner_uid;
+        }
+        if mode & S_ISGID != 0 && mode & 0o010 != 0 {
+            self.egid = owner_gid;
+            self.sgid = owner_gid;
+        }
     }
 }
 

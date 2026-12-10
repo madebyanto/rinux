@@ -1,4 +1,5 @@
 use super::mount::{self, MountId, MountTable, MountTableError};
+use crate::proc::cred::{self, Credentials};
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -49,6 +50,8 @@ pub struct Stat {
     pub size: u64,
     pub mode: u16,
     pub kind: FileType,
+    pub uid: u32,
+    pub gid: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,6 +121,7 @@ pub enum VfsError {
     FileTooLarge,
     CrossDevice,
     Permission,
+    Access,
     Loop,
 }
 
@@ -129,13 +133,14 @@ pub trait FileSystem: Send {
         path: &str,
         flags: u32,
         mode: u16,
+        owner: (u32, u32),
     ) -> Result<NodeId, VfsError> {
-        let _ = (flags, mode);
+        let _ = (flags, mode, owner);
         self.open(path)
     }
 
-    fn mkdir(&mut self, path: &str, mode: u16) -> Result<NodeId, VfsError> {
-        let _ = (path, mode);
+    fn mkdir(&mut self, path: &str, mode: u16, owner: (u32, u32)) -> Result<NodeId, VfsError> {
+        let _ = (path, mode, owner);
         Err(VfsError::Unsupported)
     }
 
@@ -164,8 +169,8 @@ pub trait FileSystem: Send {
         Ok(())
     }
 
-    fn symlink(&mut self, path: &str, target: &str) -> Result<NodeId, VfsError> {
-        let _ = (path, target);
+    fn symlink(&mut self, path: &str, target: &str, owner: (u32, u32)) -> Result<NodeId, VfsError> {
+        let _ = (path, target, owner);
         Err(VfsError::Unsupported)
     }
 
@@ -202,6 +207,27 @@ fn from_mte(e: MountTableError) -> VfsError {
         MountTableError::InvalidPath => VfsError::InvalidPath,
         MountTableError::TooManyMounts => VfsError::NoSpace,
     }
+}
+
+fn parent_of(path: &str) -> String {
+    match path.rfind('/') {
+        Some(0) => String::from("/"),
+        Some(index) => String::from(&path[..index]),
+        None => String::from("/"),
+    }
+}
+
+fn access_mask_for(flags: u32) -> u8 {
+    let mut mask = match flags & O_ACCMODE {
+        O_RDONLY => cred::MAY_READ,
+        O_WRONLY => cred::MAY_WRITE,
+        O_RDWR => cred::MAY_READ | cred::MAY_WRITE,
+        _ => 0,
+    };
+    if flags & O_TRUNC != 0 {
+        mask |= cred::MAY_WRITE;
+    }
+    mask
 }
 
 pub struct Vfs {
@@ -272,7 +298,81 @@ impl Vfs {
         self.open_nodes.get(&node).copied().unwrap_or(0)
     }
 
-    fn walk_path(&mut self, path: &str, follow_final: bool) -> Result<String, VfsError> {
+    fn stat_path_raw(&mut self, path: &str) -> Result<Stat, VfsError> {
+        let (mount_id, rel) = self.mount_table.resolve(path).ok_or(VfsError::NotMounted)?;
+        let fs = self
+            .filesystems
+            .get_mut(&mount_id)
+            .ok_or(VfsError::NotMounted)?;
+        let node = fs.open(&rel)?;
+        fs.stat(node)
+    }
+
+    fn check_dir_exec(&mut self, path: &str, cred: &Credentials) -> Result<(), VfsError> {
+        if cred.euid == cred::ROOT_UID {
+            return Ok(());
+        }
+        let stat = self.stat_path_raw(path)?;
+        if stat.kind != FileType::Directory {
+            return Err(VfsError::NotDirectory);
+        }
+        if cred.check_access(stat.mode, stat.uid, stat.gid, cred::MAY_EXEC, false) {
+            Ok(())
+        } else {
+            Err(VfsError::Access)
+        }
+    }
+
+    fn check_parent_write_exec(&mut self, child_path: &str, cred: &Credentials) -> Result<(), VfsError> {
+        if cred.euid == cred::ROOT_UID {
+            return Ok(());
+        }
+        let parent_path = parent_of(child_path);
+        let stat = self.stat_path_raw(&parent_path)?;
+        if cred.check_access(
+            stat.mode,
+            stat.uid,
+            stat.gid,
+            cred::MAY_WRITE | cred::MAY_EXEC,
+            false,
+        ) {
+            Ok(())
+        } else {
+            Err(VfsError::Access)
+        }
+    }
+
+    fn check_unlink_permission(
+        &mut self,
+        child_path: &str,
+        entry_uid: u32,
+        cred: &Credentials,
+    ) -> Result<(), VfsError> {
+        let parent_path = parent_of(child_path);
+        let stat = self.stat_path_raw(&parent_path)?;
+        if cred.euid != cred::ROOT_UID
+            && !cred.check_access(
+                stat.mode,
+                stat.uid,
+                stat.gid,
+                cred::MAY_WRITE | cred::MAY_EXEC,
+                false,
+            )
+        {
+            return Err(VfsError::Access);
+        }
+        if !cred.can_delete_in_sticky_dir(stat.mode, stat.uid, entry_uid) {
+            return Err(VfsError::Permission);
+        }
+        Ok(())
+    }
+
+    fn walk_path(
+        &mut self,
+        path: &str,
+        follow_final: bool,
+        cred: &Credentials,
+    ) -> Result<String, VfsError> {
         let mut pending: Vec<String> = path
             .split('/')
             .filter(|s| !s.is_empty())
@@ -294,6 +394,15 @@ impl Vfs {
                 resolved.push(component);
                 continue;
             }
+            let mut current_dir = String::from("/");
+            for part in resolved.iter() {
+                current_dir.push_str(part);
+                current_dir.push('/');
+            }
+            if current_dir.len() > 1 {
+                current_dir.pop();
+            }
+            self.check_dir_exec(&current_dir, cred)?;
             let mut candidate = String::from("/");
             for part in resolved.iter() {
                 candidate.push_str(part);
@@ -358,8 +467,8 @@ impl Vfs {
         Ok(result)
     }
 
-    pub fn open(&mut self, path: &str) -> Result<File, VfsError> {
-        let resolved = self.walk_path(path, true)?;
+    pub fn open(&mut self, path: &str, cred: &Credentials) -> Result<File, VfsError> {
+        let resolved = self.walk_path(path, true, cred)?;
         let (mount_id, rel) = self.mount_table.resolve(&resolved).ok_or(VfsError::NotMounted)?;
         let local = self
             .filesystems
@@ -376,15 +485,42 @@ impl Vfs {
         path: &str,
         flags: u32,
         mode: u16,
+        cred: &Credentials,
     ) -> Result<File, VfsError> {
         let follow_final = flags & O_NOFOLLOW == 0;
-        let resolved = self.walk_path(path, follow_final)?;
+        let resolved = self.walk_path(path, follow_final, cred)?;
         let (mount_id, rel) = self.mount_table.resolve(&resolved).ok_or(VfsError::NotMounted)?;
+        let existing = {
+            let fs = self
+                .filesystems
+                .get_mut(&mount_id)
+                .ok_or(VfsError::NotMounted)?;
+            match fs.open(&rel) {
+                Ok(node) => Some(fs.stat(node)?),
+                Err(VfsError::NotFound) => None,
+                Err(e) => return Err(e),
+            }
+        };
+        match existing {
+            Some(stat) => {
+                let mask = access_mask_for(flags);
+                if !cred.check_access(stat.mode, stat.uid, stat.gid, mask, false) {
+                    return Err(VfsError::Access);
+                }
+            }
+            None => {
+                if flags & O_CREAT == 0 {
+                    return Err(VfsError::NotFound);
+                }
+                self.check_parent_write_exec(&resolved, cred)?;
+            }
+        }
         let fs = self
             .filesystems
             .get_mut(&mount_id)
             .ok_or(VfsError::NotMounted)?;
-        let local = fs.open_with_flags(&rel, flags & !O_NOFOLLOW, mode)?;
+        let owner = (cred.euid, cred.egid);
+        let local = fs.open_with_flags(&rel, flags & !O_NOFOLLOW, mode, owner)?;
         if !follow_final {
             if let Ok(s) = fs.stat(local) {
                 if s.kind == FileType::Symlink {
@@ -406,8 +542,8 @@ impl Vfs {
         mount::encode_node(mount::ROOT_MOUNT, local).map_err(|_| VfsError::Unsupported)
     }
 
-    pub fn stat(&mut self, path: &str) -> Result<Stat, VfsError> {
-        let resolved = self.walk_path(path, true)?;
+    pub fn stat(&mut self, path: &str, cred: &Credentials) -> Result<Stat, VfsError> {
+        let resolved = self.walk_path(path, true, cred)?;
         let (mount_id, rel) = self.mount_table.resolve(&resolved).ok_or(VfsError::NotMounted)?;
         let fs = self
             .filesystems
@@ -419,8 +555,8 @@ impl Vfs {
         Ok(s)
     }
 
-    pub fn lstat(&mut self, path: &str) -> Result<Stat, VfsError> {
-        let resolved = self.walk_path(path, false)?;
+    pub fn lstat(&mut self, path: &str, cred: &Credentials) -> Result<Stat, VfsError> {
+        let resolved = self.walk_path(path, false, cred)?;
         let (mount_id, rel) = self.mount_table.resolve(&resolved).ok_or(VfsError::NotMounted)?;
         let fs = self
             .filesystems
@@ -432,8 +568,8 @@ impl Vfs {
         Ok(s)
     }
 
-    pub fn readlink_path(&mut self, path: &str) -> Result<Vec<u8>, VfsError> {
-        let resolved = self.walk_path(path, false)?;
+    pub fn readlink_path(&mut self, path: &str, cred: &Credentials) -> Result<Vec<u8>, VfsError> {
+        let resolved = self.walk_path(path, false, cred)?;
         let (mount_id, rel) = self.mount_table.resolve(&resolved).ok_or(VfsError::NotMounted)?;
         let fs = self
             .filesystems
@@ -450,26 +586,39 @@ impl Vfs {
         Ok(buf)
     }
 
-    pub fn symlink(&mut self, target: &str, linkpath: &str) -> Result<NodeId, VfsError> {
-        let resolved = self.walk_path(linkpath, false)?;
+    pub fn symlink(
+        &mut self,
+        target: &str,
+        linkpath: &str,
+        cred: &Credentials,
+    ) -> Result<NodeId, VfsError> {
+        let resolved = self.walk_path(linkpath, false, cred)?;
         if self.mount_table.is_mount_point(&resolved) {
             return Err(VfsError::Busy);
         }
+        self.check_parent_write_exec(&resolved, cred)?;
         let (mount_id, rel) = self.mount_table.resolve(&resolved).ok_or(VfsError::NotMounted)?;
+        let owner = (cred.euid, cred.egid);
         let local = self
             .filesystems
             .get_mut(&mount_id)
             .ok_or(VfsError::NotMounted)?
-            .symlink(&rel, target)?;
+            .symlink(&rel, target, owner)?;
         mount::encode_node(mount_id, local).map_err(|_| VfsError::Unsupported)
     }
 
-    pub fn link(&mut self, oldpath: &str, newpath: &str) -> Result<(), VfsError> {
-        let old_resolved = self.walk_path(oldpath, true)?;
-        let new_resolved = self.walk_path(newpath, false)?;
+    pub fn link(
+        &mut self,
+        oldpath: &str,
+        newpath: &str,
+        cred: &Credentials,
+    ) -> Result<(), VfsError> {
+        let old_resolved = self.walk_path(oldpath, true, cred)?;
+        let new_resolved = self.walk_path(newpath, false, cred)?;
         if self.mount_table.is_mount_point(&new_resolved) {
             return Err(VfsError::Busy);
         }
+        self.check_parent_write_exec(&new_resolved, cred)?;
         let (old_mount, old_rel) = self
             .mount_table
             .resolve(&old_resolved)
@@ -584,6 +733,30 @@ impl Vfs {
         fs.truncate(local, size)
     }
 
+    pub fn truncate_path(
+        &mut self,
+        path: &str,
+        size: u64,
+        cred: &Credentials,
+    ) -> Result<(), VfsError> {
+        let resolved = self.walk_path(path, true, cred)?;
+        let (mount_id, rel) = self.mount_table.resolve(&resolved).ok_or(VfsError::NotMounted)?;
+        let local = {
+            let fs = self
+                .filesystems
+                .get_mut(&mount_id)
+                .ok_or(VfsError::NotMounted)?;
+            let node = fs.open(&rel)?;
+            let stat = fs.stat(node)?;
+            if !cred.check_access(stat.mode, stat.uid, stat.gid, cred::MAY_WRITE, false) {
+                return Err(VfsError::Access);
+            }
+            node
+        };
+        let global = mount::encode_node(mount_id, local).map_err(|_| VfsError::Unsupported)?;
+        self.truncate(global, size)
+    }
+
     pub fn sync(&mut self) -> Result<(), VfsError> {
         for fs in self.filesystems.values_mut() {
             fs.sync()?;
@@ -633,31 +806,42 @@ impl Vfs {
         Ok(file.offset)
     }
 
-    pub fn mkdir(&mut self, path: &str, mode: u16) -> Result<NodeId, VfsError> {
-        let resolved = self.walk_path(path, false)?;
+    pub fn mkdir(&mut self, path: &str, mode: u16, cred: &Credentials) -> Result<NodeId, VfsError> {
+        let resolved = self.walk_path(path, false, cred)?;
+        self.check_parent_write_exec(&resolved, cred)?;
         let (mount_id, rel) = self.mount_table.resolve(&resolved).ok_or(VfsError::NotMounted)?;
+        let owner = (cred.euid, cred.egid);
         let local = self
             .filesystems
             .get_mut(&mount_id)
             .ok_or(VfsError::NotMounted)?
-            .mkdir(&rel, mode)?;
+            .mkdir(&rel, mode, owner)?;
         mount::encode_node(mount_id, local).map_err(|_| VfsError::Unsupported)
     }
 
-    pub fn rmdir(&mut self, path: &str) -> Result<(), VfsError> {
-        let resolved = self.walk_path(path, false)?;
+    pub fn rmdir(&mut self, path: &str, cred: &Credentials) -> Result<(), VfsError> {
+        let resolved = self.walk_path(path, false, cred)?;
         if self.mount_table.is_mount_point(&resolved) {
             return Err(VfsError::Busy);
         }
         let (mount_id, rel) = self.mount_table.resolve(&resolved).ok_or(VfsError::NotMounted)?;
+        let target_uid = {
+            let fs = self
+                .filesystems
+                .get_mut(&mount_id)
+                .ok_or(VfsError::NotMounted)?;
+            let node = fs.open(&rel)?;
+            fs.stat(node)?.uid
+        };
+        self.check_unlink_permission(&resolved, target_uid, cred)?;
         self.filesystems
             .get_mut(&mount_id)
             .ok_or(VfsError::NotMounted)?
             .rmdir(&rel)
     }
 
-    pub fn unlink(&mut self, path: &str) -> Result<NodeId, VfsError> {
-        let resolved = self.walk_path(path, false)?;
+    pub fn unlink(&mut self, path: &str, cred: &Credentials) -> Result<NodeId, VfsError> {
+        let resolved = self.walk_path(path, false, cred)?;
         if self.mount_table.is_mount_point(&resolved) {
             return Err(VfsError::Busy);
         }
@@ -667,6 +851,13 @@ impl Vfs {
             .get_mut(&mount_id)
             .ok_or(VfsError::NotMounted)?
             .open(&rel)?;
+        let target_uid = self
+            .filesystems
+            .get_mut(&mount_id)
+            .ok_or(VfsError::NotMounted)?
+            .stat(local)?
+            .uid;
+        self.check_unlink_permission(&resolved, target_uid, cred)?;
         let global = mount::encode_node(mount_id, local).map_err(|_| VfsError::Unsupported)?;
         let still_open = self.open_count(global) > 0;
         let unlinked_local = self
@@ -677,9 +868,14 @@ impl Vfs {
         mount::encode_node(mount_id, unlinked_local).map_err(|_| VfsError::Unsupported)
     }
 
-    pub fn rename(&mut self, old_path: &str, new_path: &str) -> Result<(), VfsError> {
-        let old_resolved = self.walk_path(old_path, false)?;
-        let new_resolved = self.walk_path(new_path, false)?;
+    pub fn rename(
+        &mut self,
+        old_path: &str,
+        new_path: &str,
+        cred: &Credentials,
+    ) -> Result<(), VfsError> {
+        let old_resolved = self.walk_path(old_path, false, cred)?;
+        let new_resolved = self.walk_path(new_path, false, cred)?;
         if self.mount_table.is_mount_point(&old_resolved)
             || self.mount_table.is_mount_point(&new_resolved)
         {
@@ -696,6 +892,16 @@ impl Vfs {
         if old_mount != new_mount {
             return Err(VfsError::CrossDevice);
         }
+        let old_uid = {
+            let fs = self
+                .filesystems
+                .get_mut(&old_mount)
+                .ok_or(VfsError::NotMounted)?;
+            let node = fs.open(&old_rel)?;
+            fs.stat(node)?.uid
+        };
+        self.check_unlink_permission(&old_resolved, old_uid, cred)?;
+        self.check_parent_write_exec(&new_resolved, cred)?;
         let target_local = match self
             .filesystems
             .get_mut(&old_mount)
@@ -738,6 +944,7 @@ impl core::fmt::Display for VfsError {
             VfsError::FileTooLarge => write!(formatter, "file too large"),
             VfsError::CrossDevice => write!(formatter, "cross-device operation"),
             VfsError::Permission => write!(formatter, "operation not permitted"),
+            VfsError::Access => write!(formatter, "permission denied"),
             VfsError::Loop => write!(formatter, "too many symbolic links"),
         }
     }

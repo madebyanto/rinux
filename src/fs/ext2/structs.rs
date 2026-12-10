@@ -341,6 +341,8 @@ impl GroupDescriptor {
 pub(crate) struct Inode {
     pub(crate) number: u32,
     pub(crate) mode: u16,
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
     pub(crate) size: u64,
     pub(crate) blocks: [u32; 15],
     raw: Vec<u8>,
@@ -392,6 +394,16 @@ impl Inode {
     pub(crate) fn set_mode(&mut self, mode: u16) {
         self.mode = mode;
         put_u16(&mut self.raw, 0, mode);
+    }
+
+    pub(crate) fn set_uid(&mut self, uid: u32) {
+        self.uid = uid;
+        put_u16(&mut self.raw, 2, uid as u16);
+    }
+
+    pub(crate) fn set_gid(&mut self, gid: u32) {
+        self.gid = gid;
+        put_u16(&mut self.raw, 24, gid as u16);
     }
 
     pub(crate) fn set_links_count(&mut self, links: u16) {
@@ -469,6 +481,8 @@ pub(crate) fn parse_inode(
         return Err(Ext2Error::CorruptInode);
     }
     let mode = u16_at(raw, 0);
+    let uid = u16_at(raw, 2) as u32;
+    let gid = u16_at(raw, 24) as u32;
     let size_low = u32_at(raw, 4) as u64;
     let flags = u32_at(raw, 32);
     if flags & EXTENTS_FL != 0 {
@@ -486,6 +500,8 @@ pub(crate) fn parse_inode(
     Ok(Inode {
         number,
         mode,
+        uid,
+        gid,
         size,
         blocks,
         raw: raw.to_vec(),

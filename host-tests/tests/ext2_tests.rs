@@ -1,3 +1,4 @@
+use hosttest::cred::Credentials;
 use hosttest::fs::ext2::bitmap::Bitmap;
 use hosttest::fs::ext2::dir::{
     init_dot_dotdot_block, init_empty_dir_block, insert_dir_entry, remove_dir_entry,
@@ -368,11 +369,11 @@ fn block_cache_reuses_blocks() {
 fn vfs_wraps_ext2_open_read_stat_seek_and_readdir() {
     let ext2 = mount();
     let mut vfs = Vfs::new(Box::new(ext2));
-    let mut file = vfs.open("/hello.txt").unwrap();
+    let mut file = vfs.open("/hello.txt", &Credentials::root()).unwrap();
     let mut buffer = [0u8; 32];
     let count = vfs.read(&mut file, &mut buffer).unwrap();
     assert_eq!(&buffer[..count], b"hello from ext2\n");
-    let stat = vfs.stat("/hello.txt").unwrap();
+    let stat = vfs.stat("/hello.txt", &Credentials::root()).unwrap();
     assert_eq!(stat.kind, FileType::Regular);
     assert_eq!(stat.size, 16);
     let offset = vfs.seek(&mut file, 0, 0).unwrap();
@@ -387,7 +388,7 @@ fn vfs_wraps_ext2_open_read_stat_seek_and_readdir() {
         }
     }
     assert!(found);
-    assert!(vfs.open("/missing").is_err());
+    assert!(vfs.open("/missing", &Credentials::root()).is_err());
 }
 
 fn superblock_bytes() -> [u8; 1024] {
@@ -417,7 +418,7 @@ fn fresh_rw() -> Ext2<RamDisk> {
 
 fn create_file(filesystem: &mut Ext2<RamDisk>, path: &str, contents: &[u8]) -> u32 {
     let node = filesystem
-        .open_flags(path, O_CREAT | O_RDWR, 0o644)
+        .open_flags(path, O_CREAT | O_RDWR, 0o644, (0, 0))
         .unwrap();
     if !contents.is_empty() {
         assert_eq!(
@@ -828,12 +829,12 @@ fn truncate_shrinks_and_grows_with_zero_fill() {
 #[test]
 fn vfs_write_append_and_truncate_follow_open_semantics() {
     let mut vfs = Vfs::new(Box::new(fresh_rw()));
-    let mut file = vfs.open("/hello.txt").unwrap();
+    let mut file = vfs.open("/hello.txt", &Credentials::root()).unwrap();
     assert_eq!(vfs.write(&mut file, b"abc").unwrap(), 3);
     assert_eq!(file.offset, 3);
 
-    let size = vfs.stat("/hello.txt").unwrap().size;
-    let mut appending = vfs.open("/hello.txt").unwrap();
+    let size = vfs.stat("/hello.txt", &Credentials::root()).unwrap().size;
+    let mut appending = vfs.open("/hello.txt", &Credentials::root()).unwrap();
     appending.offset = 1;
     let (count, end) = vfs.append(&mut appending, b"XYZ").unwrap();
     assert_eq!(count, 3);
@@ -842,7 +843,7 @@ fn vfs_write_append_and_truncate_follow_open_semantics() {
 
     // O_TRUNC truncates before the descriptor starts using the file.
     vfs.truncate(file.node, 0).unwrap();
-    assert_eq!(vfs.stat("/hello.txt").unwrap().size, 0);
+    assert_eq!(vfs.stat("/hello.txt", &Credentials::root()).unwrap().size, 0);
     let (count, end) = vfs.append(&mut appending, b"fresh").unwrap();
     assert_eq!((count, end), (5, 5));
     let mut buffer = [0u8; 8];
@@ -1010,7 +1011,7 @@ fn directory_block_initialises_dot_and_dotdot() {
 fn creates_files_with_o_creat_and_o_excl() {
     let mut filesystem = fresh_rw();
     let node = filesystem
-        .open_flags("/created.txt", O_CREAT | O_RDWR, 0o640)
+        .open_flags("/created.txt", O_CREAT | O_RDWR, 0o640, (0, 0))
         .unwrap();
     let stat = filesystem.stat_inode(node).unwrap();
     assert_eq!(stat.size, 0);
@@ -1025,28 +1026,28 @@ fn creates_files_with_o_creat_and_o_excl() {
     // O_CREAT on an existing file just opens it without truncating.
     assert_eq!(
         filesystem
-            .open_flags("/created.txt", O_CREAT | O_RDWR, 0o600)
+            .open_flags("/created.txt", O_CREAT | O_RDWR, 0o600, (0, 0))
             .unwrap(),
         node
     );
     assert_eq!(filesystem.stat_inode(node).unwrap().size, 7);
     // O_CREAT | O_EXCL on a missing path creates the file.
     let exclusive = filesystem
-        .open_flags("/exclusive.txt", O_CREAT | O_EXCL | O_RDWR, 0o600)
+        .open_flags("/exclusive.txt", O_CREAT | O_EXCL | O_RDWR, 0o600, (0, 0))
         .unwrap();
     assert_eq!(filesystem.lookup("/exclusive.txt").unwrap(), exclusive);
     assert_eq!(
-        filesystem.open_flags("/created.txt", O_CREAT | O_EXCL | O_RDWR, 0o600),
+        filesystem.open_flags("/created.txt", O_CREAT | O_EXCL | O_RDWR, 0o600, (0, 0)),
         Err(Ext2Error::AlreadyExists)
     );
     // A missing file without O_CREAT is still an error.
     assert_eq!(
-        filesystem.open_flags("/missing.txt", O_RDWR, 0o600),
+        filesystem.open_flags("/missing.txt", O_RDWR, 0o600, (0, 0)),
         Err(Ext2Error::NotFound)
     );
     // Directories cannot be opened for writing.
     assert_eq!(
-        filesystem.open_flags("/sub", O_RDWR, 0o600),
+        filesystem.open_flags("/sub", O_RDWR, 0o600, (0, 0)),
         Err(Ext2Error::NotFile)
     );
 
@@ -1054,7 +1055,7 @@ fn creates_files_with_o_creat_and_o_excl() {
     let hello = filesystem.lookup("/hello.txt").unwrap();
     assert_eq!(
         filesystem
-            .open_flags("/hello.txt", O_CREAT | O_RDWR | O_TRUNC, 0)
+            .open_flags("/hello.txt", O_CREAT | O_RDWR | O_TRUNC, 0, (0, 0))
             .unwrap(),
         hello
     );
@@ -1074,7 +1075,7 @@ fn creating_many_files_grows_the_directory_across_blocks() {
     for index in 0..40 {
         let name = format!("/file-{:02}-{}.txt", index, "x".repeat(180));
         let node = filesystem
-            .open_flags(&name, O_CREAT | O_RDWR, 0o644)
+            .open_flags(&name, O_CREAT | O_RDWR, 0o644, (0, 0))
             .unwrap();
         let payload = format!("payload-{}", index);
         assert_eq!(
@@ -1103,27 +1104,27 @@ fn creating_many_files_grows_the_directory_across_blocks() {
 fn vfs_open_with_flags_creates_and_truncates() {
     let mut vfs = Vfs::new(Box::new(fresh_rw()));
     let mut file = vfs
-        .open_with_flags("/vfs-created.txt", O_CREAT | O_RDWR, 0o644)
+        .open_with_flags("/vfs-created.txt", O_CREAT | O_RDWR, 0o644, &Credentials::root())
         .unwrap();
     assert_eq!(file.flags & 0o3, O_RDWR);
     assert_eq!(vfs.write(&mut file, b"hello").unwrap(), 5);
-    assert_eq!(vfs.stat("/vfs-created.txt").unwrap().size, 5);
+    assert_eq!(vfs.stat("/vfs-created.txt", &Credentials::root()).unwrap().size, 5);
 
     assert!(matches!(
-        vfs.open_with_flags("/vfs-created.txt", O_CREAT | O_EXCL | O_RDWR, 0o644),
+        vfs.open_with_flags("/vfs-created.txt", O_CREAT | O_EXCL | O_RDWR, 0o644, &Credentials::root()),
         Err(VfsError::AlreadyExists)
     ));
     let existing = vfs
-        .open_with_flags("/vfs-created.txt", O_CREAT | O_RDWR, 0o644)
+        .open_with_flags("/vfs-created.txt", O_CREAT | O_RDWR, 0o644, &Credentials::root())
         .unwrap();
     assert_eq!(existing.node, file.node);
 
     let truncated = vfs
-        .open_with_flags("/vfs-created.txt", O_RDWR | O_TRUNC, 0)
+        .open_with_flags("/vfs-created.txt", O_RDWR | O_TRUNC, 0, &Credentials::root())
         .unwrap();
     assert_eq!(vfs.stat_node(truncated.node).unwrap().size, 0);
     assert!(matches!(
-        vfs.open_with_flags("/sub", O_RDWR, 0),
+        vfs.open_with_flags("/sub", O_RDWR, 0, &Credentials::root()),
         Err(VfsError::NotFile)
     ));
 }
@@ -1158,7 +1159,7 @@ fn writes_and_truncates_on_four_kib_blocks() {
         50 * 1024
     );
     let created = filesystem
-        .open_flags("/created-256.txt", O_CREAT | O_RDWR, 0o644)
+        .open_flags("/created-256.txt", O_CREAT | O_RDWR, 0o644, (0, 0))
         .unwrap();
     assert_eq!(
         filesystem.write_file(created, 0, b"created").unwrap(),
@@ -1198,7 +1199,7 @@ fn creates_and_removes_directories_with_accounting() {
     let free_inodes = filesystem.superblock().free_inodes_count();
     let block_size = filesystem.superblock().block_size() as u64;
 
-    let dir = filesystem.mkdir("/made", 0o750).unwrap();
+    let dir = filesystem.mkdir("/made", 0o750, (0, 0)).unwrap();
     let stat = filesystem.stat_inode(dir).unwrap();
     assert_eq!(stat.kind, FileType::Directory);
     assert_eq!(stat.mode & 0o777, 0o750);
@@ -1214,20 +1215,20 @@ fn creates_and_removes_directories_with_accounting() {
     assert_eq!(filesystem.lookup("/made/..").unwrap(), root);
 
     assert_eq!(
-        filesystem.mkdir("/made", 0o755),
+        filesystem.mkdir("/made", 0o755, (0, 0)),
         Err(Ext2Error::AlreadyExists)
     );
     assert_eq!(
-        filesystem.mkdir("/hello.txt/x", 0o755),
+        filesystem.mkdir("/hello.txt/x", 0o755, (0, 0)),
         Err(Ext2Error::NotDirectory)
     );
-    assert_eq!(filesystem.mkdir("/.", 0o755), Err(Ext2Error::InvalidArgument));
+    assert_eq!(filesystem.mkdir("/.", 0o755, (0, 0)), Err(Ext2Error::InvalidArgument));
     assert_eq!(
-        filesystem.mkdir("/made/..", 0o755),
+        filesystem.mkdir("/made/..", 0o755, (0, 0)),
         Err(Ext2Error::Busy)
     );
 
-    let child = filesystem.mkdir("/made/child", 0o755).unwrap();
+    let child = filesystem.mkdir("/made/child", 0o755, (0, 0)).unwrap();
     assert_eq!(filesystem.links_count(dir).unwrap(), 3);
     let _file = create_file(&mut filesystem, "/made/child/file", b"data");
     assert_eq!(filesystem.rmdir("/made"), Err(Ext2Error::NotEmpty));
@@ -1320,14 +1321,14 @@ fn unlink_frees_files_and_defers_open_inodes() {
 fn vfs_defers_unlink_until_the_last_close() {
     let mut vfs = Vfs::new(Box::new(fresh_rw()));
     let mut file = vfs
-        .open_with_flags("/open.txt", O_CREAT | O_RDWR, 0o644)
+        .open_with_flags("/open.txt", O_CREAT | O_RDWR, 0o644, &Credentials::root())
         .unwrap();
     assert_eq!(vfs.open_count(file.node), 1);
     assert_eq!(vfs.write(&mut file, b"hello").unwrap(), 5);
 
-    let replaced = vfs.unlink("/open.txt").unwrap();
+    let replaced = vfs.unlink("/open.txt", &Credentials::root()).unwrap();
     assert_eq!(replaced, file.node);
-    assert!(matches!(vfs.stat("/open.txt"), Err(VfsError::NotFound)));
+    assert!(matches!(vfs.stat("/open.txt", &Credentials::root()), Err(VfsError::NotFound)));
     assert_eq!(vfs.open_count(file.node), 1);
 
     let mut buffer = [0u8; 16];
@@ -1394,9 +1395,9 @@ fn rename_updates_names_in_place_and_moves_files() {
 fn rename_moves_directories_between_parents() {
     let mut filesystem = fresh_rw();
     let root = filesystem.lookup("/").unwrap();
-    let src = filesystem.mkdir("/src", 0o755).unwrap();
-    let dst = filesystem.mkdir("/dst", 0o755).unwrap();
-    let child = filesystem.mkdir("/src/child", 0o755).unwrap();
+    let src = filesystem.mkdir("/src", 0o755, (0, 0)).unwrap();
+    let dst = filesystem.mkdir("/dst", 0o755, (0, 0)).unwrap();
+    let child = filesystem.mkdir("/src/child", 0o755, (0, 0)).unwrap();
     let _inner = create_file(&mut filesystem, "/src/child/inner.txt", b"inner");
 
     let root_links = filesystem.links_count(root).unwrap();
@@ -1471,9 +1472,9 @@ fn rename_replaces_targets_and_rejects_invalid_moves() {
     assert!(!filesystem.is_inode_allocated(y).unwrap());
 
     // Directory over an empty directory drops the replaced entry's link.
-    let d1 = filesystem.mkdir("/d1", 0o755).unwrap();
+    let d1 = filesystem.mkdir("/d1", 0o755, (0, 0)).unwrap();
     let _inside = create_file(&mut filesystem, "/d1/inside", b"in");
-    let d2 = filesystem.mkdir("/d2", 0o755).unwrap();
+    let d2 = filesystem.mkdir("/d2", 0o755, (0, 0)).unwrap();
     let root_links = filesystem.links_count(root).unwrap();
     filesystem.rename("/d1", "/d2", false).unwrap();
     assert_eq!(filesystem.lookup("/d1"), Err(Ext2Error::NotFound));
@@ -1486,7 +1487,7 @@ fn rename_replaces_targets_and_rejects_invalid_moves() {
 
     // Type mismatches and non-empty destinations are rejected.
     let target_file = create_file(&mut filesystem, "/target.txt", b"target");
-    let target_dir = filesystem.mkdir("/targetdir", 0o755).unwrap();
+    let target_dir = filesystem.mkdir("/targetdir", 0o755, (0, 0)).unwrap();
     assert_eq!(
         filesystem.rename("/target.txt", "/targetdir", false),
         Err(Ext2Error::NotFile)
@@ -1495,9 +1496,9 @@ fn rename_replaces_targets_and_rejects_invalid_moves() {
         filesystem.rename("/targetdir", "/target.txt", false),
         Err(Ext2Error::NotDirectory)
     );
-    let _ne_dir = filesystem.mkdir("/ne", 0o755).unwrap();
+    let _ne_dir = filesystem.mkdir("/ne", 0o755, (0, 0)).unwrap();
     let _ne_file = create_file(&mut filesystem, "/ne/file", b"ne");
-    let _occupied = filesystem.mkdir("/occupied", 0o755).unwrap();
+    let _occupied = filesystem.mkdir("/occupied", 0o755, (0, 0)).unwrap();
     let _occupied_file = create_file(&mut filesystem, "/occupied/keep", b"keep");
     assert_eq!(
         filesystem.rename("/ne", "/occupied", false),
@@ -1505,8 +1506,8 @@ fn rename_replaces_targets_and_rejects_invalid_moves() {
     );
 
     // Moving a directory into itself or a descendant is a loop.
-    let loop_dir = filesystem.mkdir("/loopdir", 0o755).unwrap();
-    let inner = filesystem.mkdir("/loopdir/inner", 0o755).unwrap();
+    let loop_dir = filesystem.mkdir("/loopdir", 0o755, (0, 0)).unwrap();
+    let inner = filesystem.mkdir("/loopdir/inner", 0o755, (0, 0)).unwrap();
     assert_eq!(
         filesystem.rename("/loopdir", "/loopdir/inner/loopdir", false),
         Err(Ext2Error::InvalidArgument)
@@ -1539,13 +1540,13 @@ fn fills_and_recycles_a_small_volume() {
     // Batched flush policy: one drive flush per completed operation, however
     // many blocks the operation transfers.
     let flush_base = filesystem.device().flushes();
-    filesystem.mkdir("/flush-check", 0o755).unwrap();
+    filesystem.mkdir("/flush-check", 0o755, (0, 0)).unwrap();
     assert_eq!(filesystem.device().flushes(), flush_base + 1);
     filesystem.rmdir("/flush-check").unwrap();
     assert_eq!(filesystem.device().flushes(), flush_base + 2);
 
     let node = filesystem
-        .open_flags("/flush.bin", O_CREAT | O_RDWR, 0o644)
+        .open_flags("/flush.bin", O_CREAT | O_RDWR, 0o644, (0, 0))
         .unwrap();
     let writes_base = filesystem.device().writes();
     let flush_base = filesystem.device().flushes();
@@ -1559,10 +1560,10 @@ fn fills_and_recycles_a_small_volume() {
     assert_eq!(read_all(&mut filesystem, node), payload);
     filesystem.unlink("/flush.bin", false).unwrap();
 
-    filesystem.mkdir("/stress", 0o755).unwrap();
-    filesystem.mkdir("/stress/d0", 0o755).unwrap();
-    filesystem.mkdir("/stress/d0/d1", 0o755).unwrap();
-    filesystem.mkdir("/stress/d0/d1/d2", 0o755).unwrap();
+    filesystem.mkdir("/stress", 0o755, (0, 0)).unwrap();
+    filesystem.mkdir("/stress/d0", 0o755, (0, 0)).unwrap();
+    filesystem.mkdir("/stress/d0/d1", 0o755, (0, 0)).unwrap();
+    filesystem.mkdir("/stress/d0/d1/d2", 0o755, (0, 0)).unwrap();
 
     // Sixteen blocks per file exhausts the 1 MiB volume before its inodes.
     let payload: Vec<u8> = (0..16 * 1024).map(pattern).collect();
@@ -1570,7 +1571,7 @@ fn fills_and_recycles_a_small_volume() {
     let mut hit_full = false;
     for index in 0..256 {
         let path = format!("/stress/d0/d1/d2/file-{index:03}.bin");
-        let node = match filesystem.open_flags(&path, O_CREAT | O_RDWR, 0o644) {
+        let node = match filesystem.open_flags(&path, O_CREAT | O_RDWR, 0o644, (0, 0)) {
             Ok(node) => node,
             Err(Ext2Error::NoSpace) => {
                 hit_full = true;
@@ -1616,7 +1617,7 @@ fn fills_and_recycles_a_small_volume() {
     );
 
     // The freed extents and inodes are reusable.
-    filesystem.mkdir("/recycled", 0o755).unwrap();
+    filesystem.mkdir("/recycled", 0o755, (0, 0)).unwrap();
     let reused_payload: Vec<u8> = (0..8 * 1024).map(pattern).collect();
     let reused = create_file(&mut filesystem, "/recycled/reused.bin", &reused_payload);
     assert_eq!(read_all(&mut filesystem, reused), reused_payload);

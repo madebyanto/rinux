@@ -1,3 +1,4 @@
+use hosttest::cred::Credentials;
 use hosttest::fs::ext2::{Ext2, Ext2Error};
 use hosttest::fs::ramdisk::RamDisk;
 use hosttest::fs::vfs::{DirCursor, FileType, O_CREAT, O_NOFOLLOW, O_RDONLY, O_RDWR, Vfs, VfsError};
@@ -129,7 +130,7 @@ fn hard_link_passes_e2fsck() {
 #[test]
 fn fast_symlink_created_and_read() {
     let mut fs = fresh_rw();
-    fs.create_symlink("/link1", "hello.txt").unwrap();
+    fs.create_symlink("/link1", "hello.txt", (0, 0)).unwrap();
     let node = fs.lookup("/link1").unwrap();
     assert_eq!(fs.stat_inode(node).unwrap().kind, FileType::Symlink);
     let mut buf = [0u8; 64];
@@ -141,7 +142,7 @@ fn fast_symlink_created_and_read() {
 fn slow_symlink_created_and_read() {
     let long_target = "a".repeat(64);
     let mut fs = fresh_rw();
-    fs.create_symlink("/longlink", &long_target).unwrap();
+    fs.create_symlink("/longlink", &long_target, (0, 0)).unwrap();
     let node = fs.lookup("/longlink").unwrap();
     assert_eq!(fs.stat_inode(node).unwrap().kind, FileType::Symlink);
     let mut buf = [0u8; 128];
@@ -153,7 +154,7 @@ fn slow_symlink_created_and_read() {
 fn symlink_has_correct_size() {
     let target = "hello.txt";
     let mut fs = fresh_rw();
-    fs.create_symlink("/link1", target).unwrap();
+    fs.create_symlink("/link1", target, (0, 0)).unwrap();
     let node = fs.lookup("/link1").unwrap();
     let inode = fs.stat_inode(node).unwrap();
     assert_eq!(inode.size as usize, target.len());
@@ -162,7 +163,7 @@ fn symlink_has_correct_size() {
 #[test]
 fn symlink_unlink_does_not_affect_target() {
     let mut fs = fresh_rw();
-    fs.create_symlink("/link1", "/hello.txt").unwrap();
+    fs.create_symlink("/link1", "/hello.txt", (0, 0)).unwrap();
     fs.unlink("/link1", false).unwrap();
     assert_eq!(fs.lookup("/link1"), Err(Ext2Error::NotFound));
     fs.lookup("/hello.txt").unwrap();
@@ -171,7 +172,7 @@ fn symlink_unlink_does_not_affect_target() {
 #[test]
 fn fast_symlink_passes_e2fsck() {
     let mut fs = fresh_rw();
-    fs.create_symlink("/link1", "hello.txt").unwrap();
+    fs.create_symlink("/link1", "hello.txt", (0, 0)).unwrap();
     let disk = fs.into_device();
     e2fsck(disk.data());
 }
@@ -180,7 +181,7 @@ fn fast_symlink_passes_e2fsck() {
 fn slow_symlink_passes_e2fsck() {
     let long_target = "b".repeat(64);
     let mut fs = fresh_rw();
-    fs.create_symlink("/longlink", &long_target).unwrap();
+    fs.create_symlink("/longlink", &long_target, (0, 0)).unwrap();
     let disk = fs.into_device();
     e2fsck(disk.data());
 }
@@ -188,7 +189,7 @@ fn slow_symlink_passes_e2fsck() {
 #[test]
 fn readdir_reports_symlink_kind() {
     let mut fs = fresh_rw();
-    fs.create_symlink("/mylink", "hello.txt").unwrap();
+    fs.create_symlink("/mylink", "hello.txt", (0, 0)).unwrap();
     let root = fs.lookup("/").unwrap();
     let mut cursor = DirCursor::new();
     let mut found = false;
@@ -211,8 +212,8 @@ fn vfs_lstat_returns_symlink_kind() {
     let mut vfs = Vfs::new(Box::new(
         Ext2::mount_rw_with_clock(RamDisk::new(image), || 1_700_000_000).unwrap(),
     ));
-    vfs.symlink("hello.txt", "/link1").unwrap();
-    let stat = vfs.lstat("/link1").unwrap();
+    vfs.symlink("hello.txt", "/link1", &Credentials::root()).unwrap();
+    let stat = vfs.lstat("/link1", &Credentials::root()).unwrap();
     assert_eq!(stat.kind, FileType::Symlink);
 }
 
@@ -222,8 +223,8 @@ fn vfs_stat_follows_symlink() {
     let mut vfs = Vfs::new(Box::new(
         Ext2::mount_rw_with_clock(RamDisk::new(image), || 1_700_000_000).unwrap(),
     ));
-    vfs.symlink("hello.txt", "/link1").unwrap();
-    let stat = vfs.stat("/link1").unwrap();
+    vfs.symlink("hello.txt", "/link1", &Credentials::root()).unwrap();
+    let stat = vfs.stat("/link1", &Credentials::root()).unwrap();
     assert_eq!(stat.kind, FileType::Regular);
 }
 
@@ -233,8 +234,8 @@ fn vfs_open_follows_symlink() {
     let mut vfs = Vfs::new(Box::new(
         Ext2::mount_rw_with_clock(RamDisk::new(image), || 1_700_000_000).unwrap(),
     ));
-    vfs.symlink("hello.txt", "/link1").unwrap();
-    let file = vfs.open("/link1").unwrap();
+    vfs.symlink("hello.txt", "/link1", &Credentials::root()).unwrap();
+    let file = vfs.open("/link1", &Credentials::root()).unwrap();
     let mut buf = vec![0u8; 32];
     let n = vfs.read_at(file.node, 0, &mut buf).unwrap();
     assert!(n > 0);
@@ -247,8 +248,8 @@ fn vfs_open_nofollow_returns_eloop_on_symlink() {
     let mut vfs = Vfs::new(Box::new(
         Ext2::mount_rw_with_clock(RamDisk::new(image), || 1_700_000_000).unwrap(),
     ));
-    vfs.symlink("hello.txt", "/link1").unwrap();
-    let result = vfs.open_with_flags("/link1", O_RDONLY | O_NOFOLLOW, 0);
+    vfs.symlink("hello.txt", "/link1", &Credentials::root()).unwrap();
+    let result = vfs.open_with_flags("/link1", O_RDONLY | O_NOFOLLOW, 0, &Credentials::root());
     assert_eq!(result, Err(VfsError::Loop));
 }
 
@@ -258,7 +259,7 @@ fn vfs_open_nofollow_succeeds_on_non_symlink() {
     let mut vfs = Vfs::new(Box::new(
         Ext2::mount_rw_with_clock(RamDisk::new(image), || 1_700_000_000).unwrap(),
     ));
-    let result = vfs.open_with_flags("/hello.txt", O_RDONLY | O_NOFOLLOW, 0);
+    let result = vfs.open_with_flags("/hello.txt", O_RDONLY | O_NOFOLLOW, 0, &Credentials::root());
     assert!(result.is_ok());
     vfs.close(result.unwrap().node).unwrap();
 }
@@ -269,9 +270,9 @@ fn vfs_symlink_cycle_returns_eloop() {
     let mut vfs = Vfs::new(Box::new(
         Ext2::mount_rw_with_clock(RamDisk::new(image), || 1_700_000_000).unwrap(),
     ));
-    vfs.symlink("/link_b", "/link_a").unwrap();
-    vfs.symlink("/link_a", "/link_b").unwrap();
-    let result = vfs.stat("/link_a");
+    vfs.symlink("/link_b", "/link_a", &Credentials::root()).unwrap();
+    vfs.symlink("/link_a", "/link_b", &Credentials::root()).unwrap();
+    let result = vfs.stat("/link_a", &Credentials::root());
     assert_eq!(result, Err(VfsError::Loop));
 }
 
@@ -281,8 +282,8 @@ fn vfs_readlink_returns_target() {
     let mut vfs = Vfs::new(Box::new(
         Ext2::mount_rw_with_clock(RamDisk::new(image), || 1_700_000_000).unwrap(),
     ));
-    vfs.symlink("hello.txt", "/link1").unwrap();
-    let target = vfs.readlink_path("/link1").unwrap();
+    vfs.symlink("hello.txt", "/link1", &Credentials::root()).unwrap();
+    let target = vfs.readlink_path("/link1", &Credentials::root()).unwrap();
     assert_eq!(target, b"hello.txt");
 }
 
@@ -292,7 +293,7 @@ fn vfs_readlink_on_non_symlink_fails() {
     let mut vfs = Vfs::new(Box::new(
         Ext2::mount_rw_with_clock(RamDisk::new(image), || 1_700_000_000).unwrap(),
     ));
-    let result = vfs.readlink_path("/hello.txt");
+    let result = vfs.readlink_path("/hello.txt", &Credentials::root());
     assert_eq!(result, Err(VfsError::InvalidArgument));
 }
 
@@ -303,9 +304,9 @@ fn vfs_link_cross_device_fails() {
     let mut vfs = Vfs::new(Box::new(
         Ext2::mount_rw_with_clock(RamDisk::new(image), || 1_700_000_000).unwrap(),
     ));
-    vfs.mkdir("/tmp", 0o755).ok();
+    vfs.mkdir("/tmp", 0o755, &Credentials::root()).ok();
     vfs.add_mount("/tmp", Box::new(TmpFs::new())).unwrap();
-    let result = vfs.link("/hello.txt", "/tmp/hello2.txt");
+    let result = vfs.link("/hello.txt", "/tmp/hello2.txt", &Credentials::root());
     assert_eq!(result, Err(VfsError::CrossDevice));
 }
 
@@ -315,8 +316,8 @@ fn vfs_absolute_symlink_followed() {
     let mut vfs = Vfs::new(Box::new(
         Ext2::mount_rw_with_clock(RamDisk::new(image), || 1_700_000_000).unwrap(),
     ));
-    vfs.symlink("/hello.txt", "/abslink").unwrap();
-    let stat = vfs.stat("/abslink").unwrap();
+    vfs.symlink("/hello.txt", "/abslink", &Credentials::root()).unwrap();
+    let stat = vfs.stat("/abslink", &Credentials::root()).unwrap();
     assert_eq!(stat.kind, FileType::Regular);
 }
 
@@ -326,10 +327,10 @@ fn vfs_relative_symlink_through_subdir_followed() {
     let mut vfs = Vfs::new(Box::new(
         Ext2::mount_rw_with_clock(RamDisk::new(image), || 1_700_000_000).unwrap(),
     ));
-    vfs.mkdir("/sub", 0o755).unwrap();
-    let file = vfs.open_with_flags("/sub/file.txt", O_CREAT | O_RDWR, 0o644).unwrap();
+    vfs.mkdir("/sub", 0o755, &Credentials::root()).unwrap();
+    let file = vfs.open_with_flags("/sub/file.txt", O_CREAT | O_RDWR, 0o644, &Credentials::root()).unwrap();
     vfs.close(file.node).unwrap();
-    vfs.symlink("../sub/file.txt", "/link_to_subfile").unwrap();
-    let stat = vfs.stat("/link_to_subfile").unwrap();
+    vfs.symlink("../sub/file.txt", "/link_to_subfile", &Credentials::root()).unwrap();
+    let stat = vfs.stat("/link_to_subfile", &Credentials::root()).unwrap();
     assert_eq!(stat.kind, FileType::Regular);
 }

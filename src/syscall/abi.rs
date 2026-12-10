@@ -1,6 +1,9 @@
 use core::mem::size_of;
 
 pub const SYS_READ: u64 = 0;
+pub const SYS_ACCESS: u64 = 21;
+pub const SYS_FACCESSAT: u64 = 269;
+pub const SYS_FACCESSAT2: u64 = 439;
 pub const SYS_POLL: u64 = 7;
 pub const SYS_SELECT: u64 = 23;
 pub const SYS_IOCTL: u64 = 16;
@@ -58,6 +61,15 @@ pub const SYS_MOUNT: u64 = 165;
 pub const SYS_UMOUNT2: u64 = 166;
 
 pub const MNT_DETACH: u64 = 2;
+
+pub const F_OK: u32 = 0;
+pub const X_OK: u32 = 1;
+pub const W_OK: u32 = 2;
+pub const R_OK: u32 = 4;
+
+pub const AT_FDCWD: i32 = -100;
+pub const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
+pub const AT_EACCESS: u32 = 0x200;
 
 pub const EPERM: i64 = 1;
 pub const ENOENT: i64 = 2;
@@ -201,6 +213,9 @@ pub enum Syscall {
     GetEgid,
     SetReuid,
     SetRegid,
+    Access,
+    Faccessat,
+    Faccessat2,
 }
 
 pub fn classify(number: u64) -> Option<Syscall> {
@@ -261,6 +276,9 @@ pub fn classify(number: u64) -> Option<Syscall> {
         SYS_GETEGID => Some(Syscall::GetEgid),
         SYS_SETREUID => Some(Syscall::SetReuid),
         SYS_SETREGID => Some(Syscall::SetRegid),
+        SYS_ACCESS => Some(Syscall::Access),
+        SYS_FACCESSAT => Some(Syscall::Faccessat),
+        SYS_FACCESSAT2 => Some(Syscall::Faccessat2),
         _ => None,
     }
 }

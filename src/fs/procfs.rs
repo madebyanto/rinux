@@ -210,14 +210,14 @@ impl FileSystem for ProcFs {
 
     fn stat(&mut self, node: NodeId) -> Result<Stat, VfsError> {
         match node {
-            INO_ROOT => Ok(Stat { node, size: 0, mode: 0o555, kind: FileType::Directory }),
+            INO_ROOT => Ok(Stat { node, size: 0, mode: 0o555, kind: FileType::Directory, uid: 0, gid: 0 }),
             INO_UPTIME | INO_MEMINFO | INO_VERSION | INO_SELF => {
-                Ok(Stat { node, size: 65536, mode: 0o444, kind: FileType::Regular })
+                Ok(Stat { node, size: 65536, mode: 0o444, kind: FileType::Regular, uid: 0, gid: 0 })
             }
             _ => {
                 match ino_kind(node) {
-                    1 => Ok(Stat { node, size: 0, mode: 0o555, kind: FileType::Directory }),
-                    2 | 3 => Ok(Stat { node, size: 65536, mode: 0o444, kind: FileType::Regular }),
+                    1 => Ok(Stat { node, size: 0, mode: 0o555, kind: FileType::Directory, uid: 0, gid: 0 }),
+                    2 | 3 => Ok(Stat { node, size: 65536, mode: 0o444, kind: FileType::Regular, uid: 0, gid: 0 }),
                     _ => Err(VfsError::NotFound),
                 }
             }
@@ -252,7 +252,7 @@ impl FileSystem for ProcFs {
         }
     }
 
-    fn mkdir(&mut self, _path: &str, _mode: u16) -> Result<NodeId, VfsError> {
+    fn mkdir(&mut self, _path: &str, _mode: u16, _owner: (u32, u32)) -> Result<NodeId, VfsError> {
         Err(VfsError::ReadOnly)
     }
 

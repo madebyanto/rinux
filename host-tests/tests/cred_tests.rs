@@ -184,7 +184,7 @@ fn tmpfs_create_applies_umask_to_stored_mode() {
     let mut fs = TmpFs::new();
     let umask = 0o027;
     let mode = apply_umask(0o666, umask);
-    let ino = fs.open_with_flags("/f", O_CREAT | O_RDWR, mode).unwrap();
+    let ino = fs.open_with_flags("/f", O_CREAT | O_RDWR, mode, (0, 0)).unwrap();
     let stat = fs.stat(ino).unwrap();
     assert_eq!(stat.mode & 0o7777, 0o640);
 }
@@ -194,7 +194,7 @@ fn tmpfs_mkdir_applies_umask_to_stored_mode() {
     let mut fs = TmpFs::new();
     let umask = 0o027;
     let mode = apply_umask(0o777, umask);
-    let ino = fs.mkdir("/d", mode).unwrap();
+    let ino = fs.mkdir("/d", mode, (0, 0)).unwrap();
     let stat = fs.stat(ino).unwrap();
     assert_eq!(stat.mode & 0o7777, 0o750);
 }
@@ -204,7 +204,7 @@ fn ext2_create_applies_umask_to_stored_mode() {
     let mut fs = fresh_ext2();
     let umask = 0o027;
     let mode = apply_umask(0o666, umask);
-    let ino = fs.open_with_flags("/f", O_CREAT | O_RDWR, mode).unwrap();
+    let ino = fs.open_with_flags("/f", O_CREAT | O_RDWR, mode, (0, 0)).unwrap();
     let stat = fs.stat(ino).unwrap();
     assert_eq!(stat.mode & 0o7777, 0o640);
 }
@@ -214,7 +214,7 @@ fn ext2_mkdir_applies_umask_to_stored_mode() {
     let mut fs = fresh_ext2();
     let umask = 0o027;
     let mode = apply_umask(0o777, umask);
-    let ino = fs.mkdir("/d", mode).unwrap();
+    let ino = fs.mkdir("/d", mode, (0, 0)).unwrap();
     let stat = fs.stat(ino).unwrap();
     assert_eq!(stat.mode & 0o7777, 0o750);
 }

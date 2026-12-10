@@ -8,6 +8,7 @@ use crate::fs::elf::{self, ElfError};
 use crate::fs::vfs::FileType;
 use crate::fs::vfs::VfsError;
 use crate::mm;
+use crate::proc::cred::{Credentials, MAY_EXEC};
 use crate::mm::address_space::AddressSpace;
 use crate::mm::uaccess::{
     PROGRAM_BASE, PROGRAM_SIZE, STACK_BASE, STACK_PAGES, STACK_SIZE, STACK_TOP, TRAMPOLINE_BASE,
@@ -45,6 +46,7 @@ impl LoadError {
             LoadError::Vfs(VfsError::NotDirectory) => abi::ENOTDIR,
             LoadError::Vfs(VfsError::NotFile) => abi::EISDIR,
             LoadError::Vfs(VfsError::InvalidPath) => abi::EINVAL,
+            LoadError::Vfs(VfsError::Access) => abi::EACCES,
             LoadError::Vfs(_) => abi::EIO,
             LoadError::Elf(ElfError::StackOverflow)
             | LoadError::Elf(ElfError::TooManyArguments)
@@ -94,11 +96,17 @@ pub struct ExecImage {
     pub heap_start: usize,
     /// Initial program break: the heap starts empty.
     pub heap_break: usize,
+    pub exec_mode: u16,
+    pub exec_uid: u32,
+    pub exec_gid: u32,
 }
 
 /// An executable file read into memory, ready for ELF validation.
 pub struct ExecFile {
     data: Vec<u8>,
+    mode: u16,
+    uid: u32,
+    gid: u32,
 }
 
 impl ExecFile {
@@ -125,16 +133,19 @@ pub fn validate_init_path(path: &str) -> Result<(), LoadError> {
 }
 
 /// Pipeline stage 2: stat and open the file, then read it into memory.
-pub fn open_executable(path: &str) -> Result<ExecFile, LoadError> {
-    let stat = crate::fs::stat_path(path)?;
+pub fn open_executable(path: &str, cred: &Credentials) -> Result<ExecFile, LoadError> {
+    let stat = crate::fs::stat_path(path, cred)?;
     if stat.kind != FileType::Regular {
         return Err(LoadError::NotRegular);
+    }
+    if !cred.check_access(stat.mode, stat.uid, stat.gid, MAY_EXEC, false) {
+        return Err(LoadError::Vfs(VfsError::Access));
     }
     let size = usize::try_from(stat.size).map_err(|_| LoadError::FileTooLarge)?;
     if size == 0 || size > MAX_ELF_FILE {
         return Err(LoadError::FileTooLarge);
     }
-    let file = crate::fs::open(path)?;
+    let file = crate::fs::open(path, cred)?;
     let result = (|| {
         let mut data = Vec::new();
         data.try_reserve_exact(size)
@@ -151,7 +162,7 @@ pub fn open_executable(path: &str) -> Result<ExecFile, LoadError> {
         if offset != size {
             return Err(LoadError::ReadFailed);
         }
-        Ok(ExecFile { data })
+        Ok(ExecFile { data, mode: stat.mode, uid: stat.uid, gid: stat.gid })
     })();
     let _ = crate::fs::close_node(file.node);
     result
@@ -302,6 +313,9 @@ pub fn build_image(
         vma,
         heap_start,
         heap_break: heap_start,
+        exec_mode: file.mode,
+        exec_uid: file.uid,
+        exec_gid: file.gid,
     })
 }
 
@@ -331,9 +345,14 @@ fn map_trampoline(address_space: &mut AddressSpace) -> Result<(), LoadError> {
 }
 
 /// Runs stages 1-4 for an already resolved path.
-pub fn prepare(path: &str, argv: &[&str], envp: &[&str]) -> Result<ExecImage, LoadError> {
+pub fn prepare(
+    path: &str,
+    argv: &[&str],
+    envp: &[&str],
+    cred: &Credentials,
+) -> Result<ExecImage, LoadError> {
     validate_path(path)?;
-    let file = open_executable(path)?;
+    let file = open_executable(path, cred)?;
     let image = validate_elf(&file)?;
     build_image(&file, &image, argv, envp)
 }
@@ -342,8 +361,13 @@ pub fn prepare(path: &str, argv: &[&str], envp: &[&str]) -> Result<ExecImage, Lo
 ///
 /// Kernel-space init discovery uses the individual pipeline stages directly so
 /// it can report which candidate failed.
-pub fn load(path: &str, argv: &[&str], envp: &[&str]) -> Result<ExecImage, LoadError> {
-    prepare(path, argv, envp)
+pub fn load(
+    path: &str,
+    argv: &[&str],
+    envp: &[&str],
+    cred: &Credentials,
+) -> Result<ExecImage, LoadError> {
+    prepare(path, argv, envp, cred)
 }
 
 fn align_up(value: u64) -> Option<u64> {

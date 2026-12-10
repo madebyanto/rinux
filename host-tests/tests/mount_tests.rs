@@ -1,3 +1,4 @@
+use hosttest::cred::Credentials;
 use hosttest::fs::mount::{decode_node, encode_node, normalize_path, MountTable, MountTableError, LOCAL_INODE_MASK, ROOT_MOUNT};
 use hosttest::fs::vfs::{
     DirCursor, DirEntry, File, FileType, NodeId, Stat, VfsError, FileSystem, Vfs, O_CREAT, O_RDWR,
@@ -25,9 +26,9 @@ impl FileSystem for MemFs {
 
     fn stat(&mut self, node: NodeId) -> Result<Stat, VfsError> {
         match node {
-            2 => Ok(Stat { node, size: 0, mode: 0o755, kind: FileType::Directory }),
-            10 => Ok(Stat { node, size: 5, mode: 0o644, kind: FileType::Regular }),
-            20 => Ok(Stat { node, size: 0, mode: 0o755, kind: FileType::Directory }),
+            2 => Ok(Stat { node, size: 0, mode: 0o755, kind: FileType::Directory, uid: 0, gid: 0 }),
+            10 => Ok(Stat { node, size: 5, mode: 0o644, kind: FileType::Regular, uid: 0, gid: 0 }),
+            20 => Ok(Stat { node, size: 0, mode: 0o755, kind: FileType::Directory, uid: 0, gid: 0 }),
             _ => Err(VfsError::NotFound),
         }
     }
@@ -220,8 +221,8 @@ fn vfs_routes_to_correct_filesystem() {
     let mut vfs = Vfs::new(Box::new(root_fs));
     vfs.add_mount("/mnt", Box::new(mnt_fs)).unwrap();
 
-    let root_file = vfs.open("/file").unwrap();
-    let mnt_file = vfs.open("/mnt/file").unwrap();
+    let root_file = vfs.open("/file", &Credentials::root()).unwrap();
+    let mnt_file = vfs.open("/mnt/file", &Credentials::root()).unwrap();
 
     assert_ne!(root_file.node, mnt_file.node);
 
@@ -241,7 +242,7 @@ fn vfs_stat_returns_global_node() {
     let mut vfs = Vfs::new(Box::new(root_fs));
     let mnt_id = vfs.add_mount("/mnt", Box::new(mnt_fs)).unwrap();
 
-    let stat = vfs.stat("/mnt/file").unwrap();
+    let stat = vfs.stat("/mnt/file", &Credentials::root()).unwrap();
     let (decoded_mid, _) = decode_node(stat.node);
     assert_eq!(decoded_mid, mnt_id);
 }
@@ -253,7 +254,7 @@ fn vfs_readdir_encodes_global_nodes() {
     let mut vfs = Vfs::new(Box::new(root_fs));
     let mnt_id = vfs.add_mount("/mnt", Box::new(mnt_fs)).unwrap();
 
-    let dir = vfs.open("/mnt").unwrap();
+    let dir = vfs.open("/mnt", &Credentials::root()).unwrap();
     let mut cursor = DirCursor::new();
     let entry = vfs.readdir(dir.node, &mut cursor).unwrap().unwrap();
     let (mid, _) = decode_node(entry.node);
@@ -267,7 +268,7 @@ fn vfs_rmdir_on_mount_point_is_busy() {
     let mut vfs = Vfs::new(Box::new(root_fs));
     vfs.add_mount("/mnt", Box::new(mnt_fs)).unwrap();
 
-    assert!(matches!(vfs.rmdir("/mnt"), Err(VfsError::Busy)));
+    assert!(matches!(vfs.rmdir("/mnt", &Credentials::root()), Err(VfsError::Busy)));
 }
 
 #[test]
@@ -277,7 +278,7 @@ fn vfs_unlink_on_mount_point_is_busy() {
     let mut vfs = Vfs::new(Box::new(root_fs));
     vfs.add_mount("/mnt", Box::new(mnt_fs)).unwrap();
 
-    assert!(matches!(vfs.unlink("/mnt"), Err(VfsError::Busy)));
+    assert!(matches!(vfs.unlink("/mnt", &Credentials::root()), Err(VfsError::Busy)));
 }
 
 #[test]
@@ -288,7 +289,7 @@ fn vfs_rename_across_mounts_is_cross_device() {
     vfs.add_mount("/mnt", Box::new(mnt_fs)).unwrap();
 
     assert!(matches!(
-        vfs.rename("/file", "/mnt/file"),
+        vfs.rename("/file", "/mnt/file", &Credentials::root()),
         Err(VfsError::CrossDevice)
     ));
 }
@@ -300,7 +301,7 @@ fn vfs_umount_with_open_file_is_busy() {
     let mut vfs = Vfs::new(Box::new(root_fs));
     vfs.add_mount("/mnt", Box::new(mnt_fs)).unwrap();
 
-    let file = vfs.open("/mnt/file").unwrap();
+    let file = vfs.open("/mnt/file", &Credentials::root()).unwrap();
     assert!(matches!(vfs.remove_mount("/mnt"), Err(VfsError::Busy)));
     vfs.close(file.node).unwrap();
     vfs.remove_mount("/mnt").unwrap();
@@ -332,8 +333,8 @@ fn vfs_same_local_inode_on_different_mounts_does_not_collide() {
     let mut vfs = Vfs::new(Box::new(root_fs));
     vfs.add_mount("/mnt", Box::new(mnt_fs)).unwrap();
 
-    let root_root = vfs.stat("/").unwrap();
-    let mnt_root = vfs.stat("/mnt").unwrap();
+    let root_root = vfs.stat("/", &Credentials::root()).unwrap();
+    let mnt_root = vfs.stat("/mnt", &Credentials::root()).unwrap();
 
     assert_ne!(root_root.node, mnt_root.node);
     let (_, root_local) = decode_node(root_root.node);

@@ -136,13 +136,13 @@ fn devfs_readdir_lists_all_entries() {
 #[test]
 fn devfs_mkdir_returns_readonly() {
     let mut fs = DevFs::new(1);
-    assert_eq!(fs.mkdir("/newdir", 0o755), Err(VfsError::ReadOnly));
+    assert_eq!(fs.mkdir("/newdir", 0o755, (0, 0)), Err(VfsError::ReadOnly));
 }
 
 #[test]
 fn tmpfs_create_and_read_file() {
     let mut fs = TmpFs::new();
-    let ino = fs.open_with_flags("/hello.txt", O_CREAT | O_RDWR, 0o644).unwrap();
+    let ino = fs.open_with_flags("/hello.txt", O_CREAT | O_RDWR, 0o644, (0, 0)).unwrap();
     let n = fs.write(ino, 0, b"hello").unwrap();
     assert_eq!(n, 5);
     let mut buf = [0u8; 8];
@@ -160,16 +160,16 @@ fn tmpfs_open_nonexistent_no_creat_fails() {
 #[test]
 fn tmpfs_oexcl_fails_on_existing() {
     let mut fs = TmpFs::new();
-    fs.open_with_flags("/f", O_CREAT | O_RDWR, 0o644).unwrap();
-    assert_eq!(fs.open_with_flags("/f", O_CREAT | O_EXCL | O_RDWR, 0o644), Err(VfsError::AlreadyExists));
+    fs.open_with_flags("/f", O_CREAT | O_RDWR, 0o644, (0, 0)).unwrap();
+    assert_eq!(fs.open_with_flags("/f", O_CREAT | O_EXCL | O_RDWR, 0o644, (0, 0)), Err(VfsError::AlreadyExists));
 }
 
 #[test]
 fn tmpfs_otrunc_clears_data() {
     let mut fs = TmpFs::new();
-    let ino = fs.open_with_flags("/f", O_CREAT | O_RDWR, 0o644).unwrap();
+    let ino = fs.open_with_flags("/f", O_CREAT | O_RDWR, 0o644, (0, 0)).unwrap();
     fs.write(ino, 0, b"data").unwrap();
-    fs.open_with_flags("/f", O_TRUNC | O_RDWR, 0o644).unwrap();
+    fs.open_with_flags("/f", O_TRUNC | O_RDWR, 0o644, (0, 0)).unwrap();
     let stat = fs.stat(ino).unwrap();
     assert_eq!(stat.size, 0);
 }
@@ -177,7 +177,7 @@ fn tmpfs_otrunc_clears_data() {
 #[test]
 fn tmpfs_mkdir_and_readdir() {
     let mut fs = TmpFs::new();
-    fs.mkdir("/subdir", 0o755).unwrap();
+    fs.mkdir("/subdir", 0o755, (0, 0)).unwrap();
     let root = fs.open("/").unwrap();
     let mut cursor = DirCursor::new();
     let mut names = alloc::vec::Vec::new();
@@ -193,15 +193,15 @@ fn tmpfs_mkdir_and_readdir() {
 #[test]
 fn tmpfs_rmdir_nonempty_fails() {
     let mut fs = TmpFs::new();
-    fs.mkdir("/d", 0o755).unwrap();
-    fs.open_with_flags("/d/f", O_CREAT | O_RDWR, 0o644).unwrap();
+    fs.mkdir("/d", 0o755, (0, 0)).unwrap();
+    fs.open_with_flags("/d/f", O_CREAT | O_RDWR, 0o644, (0, 0)).unwrap();
     assert_eq!(fs.rmdir("/d"), Err(VfsError::NotEmpty));
 }
 
 #[test]
 fn tmpfs_unlink_removes_file() {
     let mut fs = TmpFs::new();
-    fs.open_with_flags("/f", O_CREAT | O_RDWR, 0o644).unwrap();
+    fs.open_with_flags("/f", O_CREAT | O_RDWR, 0o644, (0, 0)).unwrap();
     fs.unlink("/f", false).unwrap();
     assert_eq!(fs.open("/f"), Err(VfsError::NotFound));
 }
@@ -209,7 +209,7 @@ fn tmpfs_unlink_removes_file() {
 #[test]
 fn tmpfs_rename_file() {
     let mut fs = TmpFs::new();
-    let ino = fs.open_with_flags("/old", O_CREAT | O_RDWR, 0o644).unwrap();
+    let ino = fs.open_with_flags("/old", O_CREAT | O_RDWR, 0o644, (0, 0)).unwrap();
     fs.write(ino, 0, b"content").unwrap();
     fs.rename("/old", "/new", false).unwrap();
     assert_eq!(fs.open("/old"), Err(VfsError::NotFound));
@@ -222,7 +222,7 @@ fn tmpfs_rename_file() {
 #[test]
 fn tmpfs_write_beyond_max_fails() {
     let mut fs = TmpFs::new();
-    let ino = fs.open_with_flags("/big", O_CREAT | O_RDWR, 0o644).unwrap();
+    let ino = fs.open_with_flags("/big", O_CREAT | O_RDWR, 0o644, (0, 0)).unwrap();
     let huge = alloc::vec![0u8; 2 * 1024 * 1024 + 1];
     assert_eq!(fs.write(ino, 0, &huge), Err(VfsError::NoSpace));
 }
@@ -230,7 +230,7 @@ fn tmpfs_write_beyond_max_fails() {
 #[test]
 fn tmpfs_still_open_unlink() {
     let mut fs = TmpFs::new();
-    let ino = fs.open_with_flags("/f", O_CREAT | O_RDWR, 0o644).unwrap();
+    let ino = fs.open_with_flags("/f", O_CREAT | O_RDWR, 0o644, (0, 0)).unwrap();
     fs.write(ino, 0, b"alive").unwrap();
     fs.unlink("/f", true).unwrap();
     assert_eq!(fs.open("/f"), Err(VfsError::NotFound));

@@ -56,14 +56,14 @@ impl FileSystem for DevFs {
 
     fn stat(&mut self, node: NodeId) -> Result<Stat, VfsError> {
         match node {
-            INODE_ROOT => Ok(Stat { node, size: 0, mode: 0o755, kind: FileType::Directory }),
-            INODE_NULL => Ok(Stat { node, size: 0, mode: 0o666, kind: FileType::CharDevice }),
-            INODE_ZERO => Ok(Stat { node, size: 0, mode: 0o666, kind: FileType::CharDevice }),
-            INODE_FULL => Ok(Stat { node, size: 0, mode: 0o666, kind: FileType::CharDevice }),
-            INODE_URANDOM => Ok(Stat { node, size: 0, mode: 0o666, kind: FileType::CharDevice }),
-            INODE_RANDOM => Ok(Stat { node, size: 0, mode: 0o666, kind: FileType::CharDevice }),
-            INODE_TTY => Ok(Stat { node, size: 0, mode: 0o666, kind: FileType::CharDevice }),
-            INODE_CONSOLE => Ok(Stat { node, size: 0, mode: 0o600, kind: FileType::CharDevice }),
+            INODE_ROOT => Ok(Stat { node, size: 0, mode: 0o755, kind: FileType::Directory, uid: 0, gid: 0 }),
+            INODE_NULL => Ok(Stat { node, size: 0, mode: 0o666, kind: FileType::CharDevice, uid: 0, gid: 0 }),
+            INODE_ZERO => Ok(Stat { node, size: 0, mode: 0o666, kind: FileType::CharDevice, uid: 0, gid: 0 }),
+            INODE_FULL => Ok(Stat { node, size: 0, mode: 0o666, kind: FileType::CharDevice, uid: 0, gid: 0 }),
+            INODE_URANDOM => Ok(Stat { node, size: 0, mode: 0o666, kind: FileType::CharDevice, uid: 0, gid: 0 }),
+            INODE_RANDOM => Ok(Stat { node, size: 0, mode: 0o666, kind: FileType::CharDevice, uid: 0, gid: 0 }),
+            INODE_TTY => Ok(Stat { node, size: 0, mode: 0o666, kind: FileType::CharDevice, uid: 0, gid: 0 }),
+            INODE_CONSOLE => Ok(Stat { node, size: 0, mode: 0o600, kind: FileType::CharDevice, uid: 0, gid: 0 }),
             _ => Err(VfsError::NotFound),
         }
     }
@@ -134,7 +134,7 @@ impl FileSystem for DevFs {
         }
     }
 
-    fn mkdir(&mut self, _path: &str, _mode: u16) -> Result<NodeId, VfsError> {
+    fn mkdir(&mut self, _path: &str, _mode: u16, _owner: (u32, u32)) -> Result<NodeId, VfsError> {
         Err(VfsError::ReadOnly)
     }
 

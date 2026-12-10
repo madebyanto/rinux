@@ -12,6 +12,8 @@ const MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
 
 struct TmpInode {
     mode: u16,
+    uid: u32,
+    gid: u32,
     kind: FileType,
     data: Vec<u8>,
     entries: Vec<(String, InodeId)>,
@@ -27,9 +29,15 @@ pub struct TmpFs {
 
 impl TmpFs {
     pub fn new() -> Self {
+        Self::new_with_root_mode(0o755)
+    }
+
+    pub fn new_with_root_mode(mode: u16) -> Self {
         let mut inodes = BTreeMap::new();
         inodes.insert(ROOT_INO, TmpInode {
-            mode: 0o755,
+            mode,
+            uid: 0,
+            gid: 0,
             kind: FileType::Directory,
             data: Vec::new(),
             entries: Vec::new(),
@@ -74,7 +82,13 @@ impl FileSystem for TmpFs {
         self.walk(&Self::segs(path))
     }
 
-    fn open_with_flags(&mut self, path: &str, flags: u32, mode: u16) -> Result<NodeId, VfsError> {
+    fn open_with_flags(
+        &mut self,
+        path: &str,
+        flags: u32,
+        mode: u16,
+        owner: (u32, u32),
+    ) -> Result<NodeId, VfsError> {
         let segs = Self::segs(path);
         match self.walk(&segs) {
             Ok(ino) => {
@@ -99,6 +113,8 @@ impl FileSystem for TmpFs {
                 let name = String::from(name);
                 self.inodes.insert(ino, TmpInode {
                     mode: mode & 0o7777,
+                    uid: owner.0,
+                    gid: owner.1,
                     kind: FileType::Regular,
                     data: Vec::new(),
                     entries: Vec::new(),
@@ -115,7 +131,14 @@ impl FileSystem for TmpFs {
 
     fn stat(&mut self, node: NodeId) -> Result<Stat, VfsError> {
         let inode = self.inodes.get(&node).ok_or(VfsError::NotFound)?;
-        Ok(Stat { node, size: inode.data.len() as u64, mode: inode.mode, kind: inode.kind })
+        Ok(Stat {
+            node,
+            size: inode.data.len() as u64,
+            mode: inode.mode,
+            kind: inode.kind,
+            uid: inode.uid,
+            gid: inode.gid,
+        })
     }
 
     fn read(&mut self, node: NodeId, offset: u64, buffer: &mut [u8]) -> Result<usize, VfsError> {
@@ -174,7 +197,7 @@ impl FileSystem for TmpFs {
         }
     }
 
-    fn mkdir(&mut self, path: &str, mode: u16) -> Result<NodeId, VfsError> {
+    fn mkdir(&mut self, path: &str, mode: u16, owner: (u32, u32)) -> Result<NodeId, VfsError> {
         let segs = Self::segs(path);
         if segs.is_empty() { return Err(VfsError::AlreadyExists); }
         let (parent_ino, name) = self.walk_parent(&segs)?;
@@ -187,6 +210,8 @@ impl FileSystem for TmpFs {
         let name_owned = String::from(name);
         self.inodes.insert(ino, TmpInode {
             mode: mode & 0o7777,
+            uid: owner.0,
+            gid: owner.1,
             kind: FileType::Directory,
             data: Vec::new(),
             entries: Vec::new(),

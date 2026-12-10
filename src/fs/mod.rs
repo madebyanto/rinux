@@ -12,6 +12,7 @@ pub mod mount;
 pub mod vfs;
 
 use crate::drivers::ata;
+use crate::proc::cred::Credentials;
 use crate::sync::SpinLock;
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -144,22 +145,22 @@ pub fn readdir(node: NodeId, cursor: &mut DirCursor) -> Result<Option<DirEntry>,
     vfs.readdir(node, cursor)
 }
 
-pub fn open(path: &str) -> Result<File, VfsError> {
+pub fn open(path: &str, cred: &Credentials) -> Result<File, VfsError> {
     let mut guard = VFS.lock();
     let vfs = guard.as_mut().ok_or(VfsError::NotMounted)?;
-    vfs.open(path)
+    vfs.open(path, cred)
 }
 
-pub fn open_with_flags(path: &str, flags: u32, mode: u16) -> Result<File, VfsError> {
+pub fn open_with_flags(path: &str, flags: u32, mode: u16, cred: &Credentials) -> Result<File, VfsError> {
     let mut guard = VFS.lock();
     let vfs = guard.as_mut().ok_or(VfsError::NotMounted)?;
-    vfs.open_with_flags(path, flags, mode)
+    vfs.open_with_flags(path, flags, mode, cred)
 }
 
-pub fn stat_path(path: &str) -> Result<Stat, VfsError> {
+pub fn stat_path(path: &str, cred: &Credentials) -> Result<Stat, VfsError> {
     let mut guard = VFS.lock();
     let vfs = guard.as_mut().ok_or(VfsError::NotMounted)?;
-    vfs.stat(path)
+    vfs.stat(path, cred)
 }
 
 pub fn read_node(node: NodeId, offset: u64, buffer: &mut [u8]) -> Result<usize, VfsError> {
@@ -196,37 +197,34 @@ pub fn truncate_node(node: NodeId, size: u64) -> Result<(), VfsError> {
     vfs.truncate(node, size)
 }
 
-pub fn truncate_path(path: &str, size: u64) -> Result<(), VfsError> {
+pub fn truncate_path(path: &str, size: u64, cred: &Credentials) -> Result<(), VfsError> {
     let mut guard = VFS.lock();
     let vfs = guard.as_mut().ok_or(VfsError::NotMounted)?;
-    let file = vfs.open(path)?;
-    let result = vfs.truncate(file.node, size);
-    let _ = vfs.close(file.node);
-    result
+    vfs.truncate_path(path, size, cred)
 }
 
-pub fn mkdir(path: &str, mode: u16) -> Result<NodeId, VfsError> {
+pub fn mkdir(path: &str, mode: u16, cred: &Credentials) -> Result<NodeId, VfsError> {
     let mut guard = VFS.lock();
     let vfs = guard.as_mut().ok_or(VfsError::NotMounted)?;
-    vfs.mkdir(path, mode)
+    vfs.mkdir(path, mode, cred)
 }
 
-pub fn rmdir(path: &str) -> Result<(), VfsError> {
+pub fn rmdir(path: &str, cred: &Credentials) -> Result<(), VfsError> {
     let mut guard = VFS.lock();
     let vfs = guard.as_mut().ok_or(VfsError::NotMounted)?;
-    vfs.rmdir(path)
+    vfs.rmdir(path, cred)
 }
 
-pub fn unlink(path: &str) -> Result<NodeId, VfsError> {
+pub fn unlink(path: &str, cred: &Credentials) -> Result<NodeId, VfsError> {
     let mut guard = VFS.lock();
     let vfs = guard.as_mut().ok_or(VfsError::NotMounted)?;
-    vfs.unlink(path)
+    vfs.unlink(path, cred)
 }
 
-pub fn rename(old_path: &str, new_path: &str) -> Result<(), VfsError> {
+pub fn rename(old_path: &str, new_path: &str, cred: &Credentials) -> Result<(), VfsError> {
     let mut guard = VFS.lock();
     let vfs = guard.as_mut().ok_or(VfsError::NotMounted)?;
-    vfs.rename(old_path, new_path)
+    vfs.rename(old_path, new_path, cred)
 }
 
 /// Account for a descriptor inherited by `fork` or copied by `dup`.
@@ -263,28 +261,28 @@ pub fn mount_fs(path: &str, fs: Box<dyn vfs::FileSystem>) -> Result<(), VfsError
     vfs.add_mount(path, fs).map(|_| ())
 }
 
-pub fn symlink(target: &str, linkpath: &str) -> Result<NodeId, VfsError> {
+pub fn symlink(target: &str, linkpath: &str, cred: &Credentials) -> Result<NodeId, VfsError> {
     let mut guard = VFS.lock();
     let vfs = guard.as_mut().ok_or(VfsError::NotMounted)?;
-    vfs.symlink(target, linkpath)
+    vfs.symlink(target, linkpath, cred)
 }
 
-pub fn link(oldpath: &str, newpath: &str) -> Result<(), VfsError> {
+pub fn link(oldpath: &str, newpath: &str, cred: &Credentials) -> Result<(), VfsError> {
     let mut guard = VFS.lock();
     let vfs = guard.as_mut().ok_or(VfsError::NotMounted)?;
-    vfs.link(oldpath, newpath)
+    vfs.link(oldpath, newpath, cred)
 }
 
-pub fn readlink(path: &str) -> Result<alloc::vec::Vec<u8>, VfsError> {
+pub fn readlink(path: &str, cred: &Credentials) -> Result<alloc::vec::Vec<u8>, VfsError> {
     let mut guard = VFS.lock();
     let vfs = guard.as_mut().ok_or(VfsError::NotMounted)?;
-    vfs.readlink_path(path)
+    vfs.readlink_path(path, cred)
 }
 
-pub fn lstat_path(path: &str) -> Result<vfs::Stat, VfsError> {
+pub fn lstat_path(path: &str, cred: &Credentials) -> Result<vfs::Stat, VfsError> {
     let mut guard = VFS.lock();
     let vfs = guard.as_mut().ok_or(VfsError::NotMounted)?;
-    vfs.lstat(path)
+    vfs.lstat(path, cred)
 }
 
 pub fn umount(path: &str) -> Result<(), VfsError> {
@@ -346,9 +344,10 @@ impl procfs::ProcInfo for KernelProcInfo {
 pub fn auto_mount_virtual() {
     use alloc::boxed::Box;
 
+    let root_cred = Credentials::root();
     let dirs = ["/dev", "/proc", "/tmp"];
     for dir in &dirs {
-        let _ = mkdir(dir, 0o755);
+        let _ = mkdir(dir, 0o755, &root_cred);
     }
 
     let seed = crate::proc::scheduler::current_ticks() | 1;
@@ -364,7 +363,7 @@ pub fn auto_mount_virtual() {
         crate::kprintln!("procfs mounted at /proc");
     }
 
-    if let Err(e) = mount_fs("/tmp", Box::new(tmpfs::TmpFs::new())) {
+    if let Err(e) = mount_fs("/tmp", Box::new(tmpfs::TmpFs::new_with_root_mode(0o1777))) {
         crate::kprintln!("tmpfs mount failed: {}", e);
     } else {
         crate::kprintln!("tmpfs mounted at /tmp");

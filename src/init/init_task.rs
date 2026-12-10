@@ -7,6 +7,7 @@
 use crate::arch::x86_64::cpu;
 use crate::fs::binfmt_elf::{self, ExecImage, LoadError};
 use crate::init::cmdline;
+use crate::proc::cred::Credentials;
 use crate::proc::{context, scheduler};
 
 /// Maximum number of candidates: one `init=` path plus four fallbacks.
@@ -63,7 +64,8 @@ pub extern "C" fn kernel_init() -> ! {
 /// return on success.
 pub fn kernel_execve(path: &str, argv: &[&str], envp: &[&str]) -> Result<(), LoadError> {
     binfmt_elf::validate_init_path(path)?;
-    let file = binfmt_elf::open_executable(path)?;
+    let cred = scheduler::current_cred().unwrap_or_else(Credentials::root);
+    let file = binfmt_elf::open_executable(path, &cred)?;
     let parsed = binfmt_elf::validate_elf(&file)?;
     let image = binfmt_elf::build_image(&file, &parsed, argv, envp)?;
     let basename = path.rsplit('/').next().unwrap_or(path);
@@ -81,6 +83,9 @@ fn commit(image: ExecImage, name: [u8; 16]) -> ! {
         vma,
         heap_start,
         heap_break,
+        exec_mode,
+        exec_uid,
+        exec_gid,
     } = image;
     let new_root = address_space.root();
     let old = match scheduler::replace_image(address_space, vma, heap_start, heap_break) {
@@ -89,6 +94,7 @@ fn commit(image: ExecImage, name: [u8; 16]) -> ! {
     };
     cpu::write_cr3(new_root);
     drop(old);
+    scheduler::current_apply_exec_bits(exec_mode, exec_uid, exec_gid);
     if scheduler::reset_signals_for_exec().is_err() {
         panic!("kernel_execve: cannot reset signal state");
     }

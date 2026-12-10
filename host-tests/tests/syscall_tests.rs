@@ -15,6 +15,8 @@ use hosttest::syscall_abi::{
     SYS_MOUNT, SYS_UMOUNT2, EXDEV, ENODEV, MNT_DETACH,
     SYS_UMASK, SYS_GETUID, SYS_GETGID, SYS_SETUID, SYS_SETGID, SYS_GETEUID, SYS_GETEGID,
     SYS_SETREUID, SYS_SETREGID,
+    SYS_ACCESS, SYS_FACCESSAT, SYS_FACCESSAT2, F_OK, X_OK, W_OK, R_OK, AT_FDCWD,
+    AT_SYMLINK_NOFOLLOW, AT_EACCESS, EACCES,
 };
 
 #[test]
@@ -243,4 +245,22 @@ fn credential_syscall_numbers() {
     assert_eq!(classify(SYS_GETEGID), Some(Syscall::GetEgid));
     assert_eq!(classify(SYS_SETREUID), Some(Syscall::SetReuid));
     assert_eq!(classify(SYS_SETREGID), Some(Syscall::SetRegid));
+}
+
+#[test]
+fn access_syscall_numbers() {
+    assert_eq!(SYS_ACCESS, 21);
+    assert_eq!(SYS_FACCESSAT, 269);
+    assert_eq!(SYS_FACCESSAT2, 439);
+    assert_eq!(F_OK, 0);
+    assert_eq!(X_OK, 1);
+    assert_eq!(W_OK, 2);
+    assert_eq!(R_OK, 4);
+    assert_eq!(AT_FDCWD, -100);
+    assert_eq!(AT_SYMLINK_NOFOLLOW, 0x100);
+    assert_eq!(AT_EACCESS, 0x200);
+    assert_eq!(EACCES, 13);
+    assert_eq!(classify(SYS_ACCESS), Some(Syscall::Access));
+    assert_eq!(classify(SYS_FACCESSAT), Some(Syscall::Faccessat));
+    assert_eq!(classify(SYS_FACCESSAT2), Some(Syscall::Faccessat2));
 }

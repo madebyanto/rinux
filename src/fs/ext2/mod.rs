@@ -641,6 +641,8 @@ impl<D: BlockDevice> Ext2<D> {
             size: inode.size,
             mode: inode.mode,
             kind: inode.kind(),
+            uid: inode.uid,
+            gid: inode.gid,
         })
     }
 
@@ -650,7 +652,13 @@ impl<D: BlockDevice> Ext2<D> {
     }
 
     /// Resolve `path`, creating the final component when `O_CREAT` is set.
-    pub fn open_flags(&mut self, path: &str, flags: u32, mode: u16) -> Result<NodeId, Ext2Error> {
+    pub fn open_flags(
+        &mut self,
+        path: &str,
+        flags: u32,
+        mode: u16,
+        owner: (u32, u32),
+    ) -> Result<NodeId, Ext2Error> {
         if path.len() > MAX_PATH {
             return Err(Ext2Error::InvalidPath);
         }
@@ -679,7 +687,7 @@ impl<D: BlockDevice> Ext2<D> {
                 }
                 let (parent_path, name) = split_parent(path)?;
                 let parent = self.lookup(parent_path)?;
-                self.create_file(parent, name, mode)
+                self.create_file(parent, name, mode, owner)
             }
             Err(error) => Err(error),
         }
@@ -691,6 +699,7 @@ impl<D: BlockDevice> Ext2<D> {
         parent: NodeId,
         name: &str,
         mode: u16,
+        owner: (u32, u32),
     ) -> Result<NodeId, Ext2Error> {
         self.require_writable()?;
         let mut parent_inode = self.read_inode(parent)?;
@@ -713,6 +722,8 @@ impl<D: BlockDevice> Ext2<D> {
             }
         };
         inode.set_mode(S_IFREG | (mode & 0o7777));
+        inode.set_uid(owner.0);
+        inode.set_gid(owner.1);
         inode.set_links_count(1);
         let now = self.now();
         inode.set_atime(now);
@@ -736,6 +747,7 @@ impl<D: BlockDevice> Ext2<D> {
         &mut self,
         path: &str,
         target: &str,
+        owner: (u32, u32),
     ) -> Result<NodeId, Ext2Error> {
         self.require_writable()?;
         if path.len() > MAX_PATH || target.is_empty() || target.len() > 4095 {
@@ -763,6 +775,8 @@ impl<D: BlockDevice> Ext2<D> {
             }
         };
         inode.set_mode(S_IFLNK | 0o777);
+        inode.set_uid(owner.0);
+        inode.set_gid(owner.1);
         inode.set_links_count(1);
         let now = self.now();
         inode.set_atime(now);
@@ -969,7 +983,7 @@ impl<D: BlockDevice> Ext2<D> {
 
     /// Create a directory in `path`, adding its `.`/`..` block and a parent
     /// entry. A failed insertion rolls back the block, inode and group counts.
-    pub fn mkdir(&mut self, path: &str, mode: u16) -> Result<NodeId, Ext2Error> {
+    pub fn mkdir(&mut self, path: &str, mode: u16, owner: (u32, u32)) -> Result<NodeId, Ext2Error> {
         self.require_writable()?;
         let (parent_path, name) = split_path(path)?;
         check_namespace_name(name)?;
@@ -995,6 +1009,8 @@ impl<D: BlockDevice> Ext2<D> {
             }
         };
         inode.set_mode(S_IFDIR | (mode & 0o7777));
+        inode.set_uid(owner.0);
+        inode.set_gid(owner.1);
         inode.set_links_count(2);
         let now = self.now();
         inode.set_atime(now);
@@ -2253,12 +2269,13 @@ impl<D: BlockDevice + Send> FileSystem for Ext2<D> {
         path: &str,
         flags: u32,
         mode: u16,
+        owner: (u32, u32),
     ) -> Result<NodeId, VfsError> {
-        self.open_flags(path, flags, mode).map_err(VfsError::from)
+        self.open_flags(path, flags, mode, owner).map_err(VfsError::from)
     }
 
-    fn mkdir(&mut self, path: &str, mode: u16) -> Result<NodeId, VfsError> {
-        Ext2::mkdir(self, path, mode).map_err(VfsError::from)
+    fn mkdir(&mut self, path: &str, mode: u16, owner: (u32, u32)) -> Result<NodeId, VfsError> {
+        Ext2::mkdir(self, path, mode, owner).map_err(VfsError::from)
     }
 
     fn rmdir(&mut self, path: &str) -> Result<(), VfsError> {
@@ -2302,8 +2319,8 @@ impl<D: BlockDevice + Send> FileSystem for Ext2<D> {
         Ext2::sync(self).map_err(VfsError::from)
     }
 
-    fn symlink(&mut self, path: &str, target: &str) -> Result<NodeId, VfsError> {
-        Ext2::create_symlink(self, path, target).map_err(VfsError::from)
+    fn symlink(&mut self, path: &str, target: &str, owner: (u32, u32)) -> Result<NodeId, VfsError> {
+        Ext2::create_symlink(self, path, target, owner).map_err(VfsError::from)
     }
 
     fn link(&mut self, oldpath: &str, newpath: &str) -> Result<(), VfsError> {

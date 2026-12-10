@@ -121,6 +121,9 @@ fn dispatch(frame: &mut SyscallFrame) -> u64 {
         Some(abi::Syscall::GetEgid) => sys_getegid(),
         Some(abi::Syscall::SetReuid) => sys_setreuid(arg0, arg1),
         Some(abi::Syscall::SetRegid) => sys_setregid(arg0, arg1),
+        Some(abi::Syscall::Access) => sys_access(arg0, arg1),
+        Some(abi::Syscall::Faccessat) => sys_faccessat(arg0, arg1, arg2),
+        Some(abi::Syscall::Faccessat2) => sys_faccessat2(arg0, arg1, arg2, frame.r10),
         None => abi::errno(abi::ENOSYS),
     }
 }
@@ -364,7 +367,11 @@ fn sys_open(path: u64, flags: u64, mode: u64) -> u64 {
             Err(error) => fd_errno(error),
         };
     }
-    let file = match fs::open_with_flags(&path, flags, mode) {
+    let cred = match scheduler::current_cred() {
+        Some(cred) => cred,
+        None => return abi::errno(abi::ESRCH),
+    };
+    let file = match fs::open_with_flags(&path, flags, mode, &cred) {
         Ok(file) => file,
         Err(error) => return vfs_errno(error),
     };
@@ -393,7 +400,11 @@ fn sys_stat(path: u64, buffer: u64) -> u64 {
         Ok(path) => path,
         Err(error) => return error,
     };
-    let stat = match fs::stat_path(&path) {
+    let cred = match scheduler::current_cred() {
+        Some(cred) => cred,
+        None => return abi::errno(abi::ESRCH),
+    };
+    let stat = match fs::stat_path(&path, &cred) {
         Ok(stat) => stat,
         Err(error) => return vfs_errno(error),
     };
@@ -423,7 +434,11 @@ fn sys_lstat(path: u64, buffer: u64) -> u64 {
         Ok(path) => path,
         Err(error) => return error,
     };
-    let stat = match fs::lstat_path(&path) {
+    let cred = match scheduler::current_cred() {
+        Some(cred) => cred,
+        None => return abi::errno(abi::ESRCH),
+    };
+    let stat = match fs::lstat_path(&path, &cred) {
         Ok(stat) => stat,
         Err(error) => return vfs_errno(error),
     };
@@ -457,7 +472,11 @@ fn sys_link(oldpath: u64, newpath: u64) -> u64 {
         Ok(p) => p,
         Err(e) => return e,
     };
-    match fs::link(&old, &new) {
+    let cred = match scheduler::current_cred() {
+        Some(cred) => cred,
+        None => return abi::errno(abi::ESRCH),
+    };
+    match fs::link(&old, &new, &cred) {
         Ok(()) => 0,
         Err(e) => vfs_errno(e),
     }
@@ -472,7 +491,11 @@ fn sys_symlink(target: u64, linkpath: u64) -> u64 {
         Ok(p) => p,
         Err(e) => return e,
     };
-    match fs::symlink(&tgt, &lp) {
+    let cred = match scheduler::current_cred() {
+        Some(cred) => cred,
+        None => return abi::errno(abi::ESRCH),
+    };
+    match fs::symlink(&tgt, &lp, &cred) {
         Ok(_) => 0,
         Err(e) => vfs_errno(e),
     }
@@ -490,7 +513,11 @@ fn sys_readlink(path: u64, buf: u64, bufsiz: u64) -> u64 {
     if !scheduler::current_user_writable(buf as usize, bufsiz) {
         return abi::errno(abi::EFAULT);
     }
-    let target = match fs::readlink(&path) {
+    let cred = match scheduler::current_cred() {
+        Some(cred) => cred,
+        None => return abi::errno(abi::ESRCH),
+    };
+    let target = match fs::readlink(&path, &cred) {
         Ok(t) => t,
         Err(e) => return vfs_errno(e),
     };
@@ -583,7 +610,11 @@ fn sys_truncate(path: u64, length: u64) -> u64 {
         Ok(path) => path,
         Err(error) => return error,
     };
-    match fs::truncate_path(&path, length) {
+    let cred = match scheduler::current_cred() {
+        Some(cred) => cred,
+        None => return abi::errno(abi::ESRCH),
+    };
+    match fs::truncate_path(&path, length, &cred) {
         Ok(()) => 0,
         Err(error) => vfs_errno(error),
     }
@@ -618,7 +649,11 @@ fn sys_mkdir(path: u64, mode: u64) -> u64 {
         (mode as u16) & 0o7777
     };
     let mode = scheduler::current_apply_umask(mode);
-    match fs::mkdir(&path, mode) {
+    let cred = match scheduler::current_cred() {
+        Some(cred) => cred,
+        None => return abi::errno(abi::ESRCH),
+    };
+    match fs::mkdir(&path, mode, &cred) {
         Ok(_) => 0,
         Err(error) => vfs_errno(error),
     }
@@ -629,7 +664,11 @@ fn sys_rmdir(path: u64) -> u64 {
         Ok(path) => path,
         Err(error) => return error,
     };
-    match fs::rmdir(&path) {
+    let cred = match scheduler::current_cred() {
+        Some(cred) => cred,
+        None => return abi::errno(abi::ESRCH),
+    };
+    match fs::rmdir(&path, &cred) {
         Ok(()) => 0,
         Err(error) => vfs_errno(error),
     }
@@ -640,7 +679,11 @@ fn sys_unlink(path: u64) -> u64 {
         Ok(path) => path,
         Err(error) => return error,
     };
-    match fs::unlink(&path) {
+    let cred = match scheduler::current_cred() {
+        Some(cred) => cred,
+        None => return abi::errno(abi::ESRCH),
+    };
+    match fs::unlink(&path, &cred) {
         Ok(_) => 0,
         Err(error) => vfs_errno(error),
     }
@@ -655,7 +698,11 @@ fn sys_rename(old_path: u64, new_path: u64) -> u64 {
         Ok(path) => path,
         Err(error) => return error,
     };
-    match fs::rename(&old_path, &new_path) {
+    let cred = match scheduler::current_cred() {
+        Some(cred) => cred,
+        None => return abi::errno(abi::ESRCH),
+    };
+    match fs::rename(&old_path, &new_path, &cred) {
         Ok(()) => 0,
         Err(error) => vfs_errno(error),
     }
@@ -841,7 +888,11 @@ fn sys_execve(frame: &mut SyscallFrame, path: u64, argv: u64, envp: u64) -> u64 
     };
     let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
     let envp_refs: Vec<&str> = envp.iter().map(String::as_str).collect();
-    let image = match binfmt_elf::load(&path, &argv_refs, &envp_refs) {
+    let cred = match scheduler::current_cred() {
+        Some(cred) => cred,
+        None => return abi::errno(abi::ESRCH),
+    };
+    let image = match binfmt_elf::load(&path, &argv_refs, &envp_refs, &cred) {
         Ok(image) => image,
         Err(error) => return load_errno(error),
     };
@@ -852,6 +903,9 @@ fn sys_execve(frame: &mut SyscallFrame, path: u64, argv: u64, envp: u64) -> u64 
         vma,
         heap_start,
         heap_break,
+        exec_mode,
+        exec_uid,
+        exec_gid,
     } = image;
     let new_root = address_space.root();
     let old = match scheduler::replace_image(address_space, vma, heap_start, heap_break) {
@@ -860,6 +914,7 @@ fn sys_execve(frame: &mut SyscallFrame, path: u64, argv: u64, envp: u64) -> u64 
     };
     cpu::write_cr3(new_root);
     drop(old);
+    scheduler::current_apply_exec_bits(exec_mode, exec_uid, exec_gid);
     // The image is committed; there is no error path left. Exec keeps the
     // blocked mask but resets caught dispositions and discards pending signals.
     let _ = scheduler::reset_signals_for_exec();
@@ -1386,6 +1441,58 @@ fn sys_setregid(rgid: u64, egid: u64) -> u64 {
     }
 }
 
+fn sys_access(path: u64, mode: u64) -> u64 {
+    sys_faccessat2(abi::AT_FDCWD as u64, path, mode, 0)
+}
+
+fn sys_faccessat(dirfd: u64, path: u64, mode: u64) -> u64 {
+    sys_faccessat2(dirfd, path, mode, 0)
+}
+
+fn sys_faccessat2(dirfd: u64, path: u64, mode: u64, flags: u64) -> u64 {
+    let dirfd = dirfd as u32 as i32;
+    if dirfd != abi::AT_FDCWD {
+        return abi::errno(abi::EBADF);
+    }
+    let mode = mode as u32;
+    if mode & !(abi::X_OK | abi::W_OK | abi::R_OK) != 0 {
+        return abi::errno(abi::EINVAL);
+    }
+    let flags = flags as u32;
+    if flags & !(abi::AT_EACCESS | abi::AT_SYMLINK_NOFOLLOW) != 0 {
+        return abi::errno(abi::EINVAL);
+    }
+    let path = match user_path(path) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    let mut cred = match scheduler::current_cred() {
+        Some(cred) => cred,
+        None => return abi::errno(abi::ESRCH),
+    };
+    if flags & abi::AT_EACCESS == 0 {
+        cred.euid = cred.uid;
+        cred.egid = cred.gid;
+    }
+    let stat_result = if flags & abi::AT_SYMLINK_NOFOLLOW != 0 {
+        fs::lstat_path(&path, &cred)
+    } else {
+        fs::stat_path(&path, &cred)
+    };
+    let stat = match stat_result {
+        Ok(stat) => stat,
+        Err(error) => return vfs_errno(error),
+    };
+    if mode == abi::F_OK as u32 {
+        return 0;
+    }
+    if cred.check_access(stat.mode, stat.uid, stat.gid, mode as u8, false) {
+        0
+    } else {
+        abi::errno(abi::EACCES)
+    }
+}
+
 fn signal_errno(error: SignalError) -> u64 {
     match error {
         SignalError::NotInitialized | SignalError::NoCurrentProcess => abi::errno(abi::ESRCH),
@@ -1458,6 +1565,7 @@ fn vfs_errno(error: VfsError) -> u64 {
         VfsError::FileTooLarge => abi::errno(abi::EFBIG),
         VfsError::CrossDevice => abi::errno(abi::EXDEV),
         VfsError::Permission => abi::errno(abi::EPERM),
+        VfsError::Access => abi::errno(abi::EACCES),
         VfsError::Loop => abi::errno(abi::ELOOP),
     }
 }
@@ -1959,7 +2067,7 @@ fn sys_mount(_source: u64, target: u64, fstype: u64, _flags: u64, _data: u64) ->
         Ok(p) => p,
         Err(e) => return e,
     };
-    match fs::stat_path(&target) {
+    match fs::stat_path(&target, &crate::proc::cred::Credentials::root()) {
         Ok(stat) if stat.kind == FileType::Directory => {}
         Ok(_) => return abi::errno(abi::ENOTDIR),
         Err(e) => return vfs_errno(e),

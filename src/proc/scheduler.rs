@@ -878,6 +878,16 @@ pub fn current_apply_umask(mode: u16) -> u16 {
     cred::apply_umask(mode, umask)
 }
 
+pub fn current_apply_exec_bits(mode: u16, uid: u32, gid: u32) {
+    cpu::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let Some(scheduler) = guard.as_mut() else { return };
+        let Some(pid) = scheduler.current else { return };
+        let Some(process) = scheduler.process_mut(pid) else { return };
+        process.cred.apply_exec_bits(mode, uid, gid);
+    })
+}
+
 pub fn handle_tty_signal(signal: TtySignal) {
     let sig = match signal {
         TtySignal::Int => Signal::INT,
