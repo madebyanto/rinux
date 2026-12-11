@@ -84,13 +84,20 @@ pub fn prepare_stack(stack: &mut [u8], entry: TaskEntry) -> Context {
 /// The child starts directly in `fork_child_start`, not in `task_start`:
 /// `task_start` enables interrupts before calling the entry point, and an IRQ
 /// taken there would push a trap frame on top of the frame copy below.
-pub fn prepare_fork_stack(stack: &mut [u8], frame: &SyscallFrame) -> Context {
+pub fn prepare_fork_stack(
+    stack: &mut [u8],
+    frame: &SyscallFrame,
+    user_rsp: Option<u64>,
+) -> Context {
     let top = (stack.as_mut_ptr() as usize + stack.len()) & !0xF;
     let frame_ptr = (top - FORK_FRAME_OFFSET) as *mut SyscallFrame;
     unsafe {
         core::ptr::copy_nonoverlapping(frame, frame_ptr, 1);
         // The child returns 0 from `fork`; every other register is inherited.
         (*frame_ptr).rax = 0;
+        if let Some(rsp) = user_rsp {
+            (*frame_ptr).user_rsp = rsp;
+        }
     }
     Context {
         rsp: prepare_slot(stack, fork_child_start as *const () as usize),
@@ -103,4 +110,9 @@ pub fn prepare_fork_stack(stack: &mut [u8], frame: &SyscallFrame) -> Context {
 #[no_mangle]
 pub extern "C" fn task_finished() -> ! {
     super::scheduler::exit_current(0)
+}
+
+#[no_mangle]
+pub extern "C" fn fork_child_finish() {
+    super::scheduler::child_first_run()
 }

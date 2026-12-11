@@ -3,7 +3,7 @@ use super::cred::{self, CredError, Credentials, DEFAULT_UMASK};
 use super::dispatch::{self, Slot};
 use super::pid::{Pid, PidAllocator, INIT_PID};
 use super::process::{
-    ExitStatus, InterruptedSyscall, Process, ProcessState, SignalState, TaskEntry,
+    ChildSpec, ExitStatus, InterruptedSyscall, Process, ProcessState, SignalState, TaskEntry,
 };
 use super::queue::{ReadyQueue, MAX_PROCESSES};
 use super::reap::ReapList;
@@ -11,7 +11,7 @@ use super::signal::{
     self, handler_mask, DefaultAction, SigAction, SigSet, Siginfo, Signal, SignalFrame, StackRange,
     MAX_SIGNAL_DEPTH, SIGNAL_FRAME_CONTEXT_OFFSET, SIGNAL_FRAME_INFO_OFFSET,
 };
-use super::thread::{self, Resources, SharedFiles, Sharing};
+use super::thread::{self, CloneRequest, Member, ParentIdentity, Resources, SharedFiles};
 use super::wait::WaitTarget;
 use super::wait_queue::{PidQueue, QueueError};
 use crate::arch::x86_64::cpu;
@@ -47,6 +47,7 @@ pub enum SchedulerError {
     KeyboardQueueFull,
     PipeTableFull,
     InvalidPipe,
+    Interrupted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +67,8 @@ pub enum ForkError {
     PidExhausted,
     OutOfMemory,
     QueueFull,
+    Invalid,
+    GroupExiting,
 }
 
 /// Failures of the signal entry points.
@@ -188,12 +191,137 @@ impl Scheduler {
         queue.push(pid).is_ok()
     }
 
+    fn members(&self) -> impl Iterator<Item = Member> + '_ {
+        self.processes.iter().flatten().map(|process| Member {
+            tid: process.pid,
+            tgid: process.tgid,
+            zombie: process.state == ProcessState::Zombie,
+            blocked: process.signals.blocked,
+        })
+    }
+
+    fn group_alive(&self, tgid: Pid) -> bool {
+        thread::group_alive(self.members(), tgid)
+    }
+
+    fn group_reapable(&self, tgid: Pid) -> bool {
+        thread::leader_reapable(self.members(), tgid)
+    }
+
+    fn tgid_of(&self, pid: Pid) -> Pid {
+        self.process(pid).map_or(pid, |process| process.tgid)
+    }
+
     fn has_zombie_child(&self, parent: Pid, target: WaitTarget) -> bool {
         self.processes.iter().flatten().any(|process| {
-            process.parent == Some(parent)
+            process.pid == process.tgid
+                && process.parent == Some(parent)
                 && target.matches(process.pid)
                 && process.state == ProcessState::Zombie
+                && self.group_reapable(process.tgid)
         })
+    }
+
+    fn queue_group_signal(
+        &mut self,
+        tgid: Pid,
+        signal: Signal,
+        info: Siginfo,
+    ) -> Result<(), SignalError> {
+        let target = thread::pick_signal_thread(self.members(), tgid, signal)
+            .ok_or(SignalError::NoSuchProcess)?;
+        self.queue_signal(target, signal, info)
+    }
+
+    fn set_group_ids(&mut self, tgid: Pid, pgid: Option<Pid>, sid: Option<Pid>) {
+        for process in self.processes.iter_mut().flatten() {
+            if process.tgid != tgid {
+                continue;
+            }
+            if let Some(pgid) = pgid {
+                process.pgid = pgid;
+            }
+            if let Some(sid) = sid {
+                process.sid = sid;
+            }
+        }
+    }
+
+    fn begin_group_exit(&mut self, tgid: Pid, caller: Pid, status: ExitStatus) {
+        let mut siblings = [None; MAX_PROCESSES];
+        let mut count = 0;
+        for process in self.processes.iter_mut().flatten() {
+            if process.tgid != tgid {
+                continue;
+            }
+            let effective = *process.group_exit.get_or_insert(status);
+            if process.state == ProcessState::Zombie {
+                if process.pid == process.tgid {
+                    process.exit_status = Some(effective);
+                }
+            } else if process.pid != caller && count < MAX_PROCESSES {
+                siblings[count] = Some(process.pid);
+                count += 1;
+            }
+        }
+        let kill = Siginfo::kernel(Signal::KILL, signal::SI_KERNEL, 0);
+        for pid in siblings.iter().take(count).flatten() {
+            let _ = self.queue_signal(*pid, Signal::KILL, kill);
+        }
+    }
+
+    fn wake_child_waiters(&mut self, parent_tgid: Pid, child_tgid: Pid) {
+        let mut waiters = [None; MAX_PROCESSES];
+        let mut count = 0;
+        for process in self.processes.iter().flatten() {
+            if process.tgid == parent_tgid
+                && process.state == ProcessState::Blocked
+                && process
+                    .waiting_for
+                    .map(|target| target.matches(child_tgid))
+                    .unwrap_or(false)
+                && count < MAX_PROCESSES
+            {
+                waiters[count] = Some(process.pid);
+                count += 1;
+            }
+        }
+        for pid in waiters.iter().take(count).flatten() {
+            if let Some(process) = self.process_mut(*pid) {
+                process.state = ProcessState::Ready;
+                process.waiting_for = None;
+            }
+            let _ = self.ready.push(*pid);
+        }
+    }
+
+    fn report_group_exit(&mut self, tgid: Pid, fallback: ExitStatus) -> ExitStatus {
+        let (parent, exit_signal, status) = match self.process(tgid) {
+            Some(leader) => (
+                leader.parent,
+                leader.exit_signal,
+                leader.exit_status.unwrap_or(fallback),
+            ),
+            None => (None, None, fallback),
+        };
+        let live_parent = parent.filter(|parent| self.group_alive(*parent));
+        if let Some(parent_tgid) = live_parent {
+            self.wake_child_waiters(parent_tgid, tgid);
+            if let Some(signal) = exit_signal {
+                let mut info = status.child_info(tgid);
+                info.signo = signal.number() as i32;
+                let _ = self.queue_group_signal(parent_tgid, signal, info);
+            }
+        }
+        for process in self.processes.iter_mut().flatten() {
+            if process.parent == Some(tgid) {
+                process.parent = Some(INIT_PID);
+            }
+        }
+        if live_parent.is_none() {
+            let _ = self.reap.push(tgid);
+        }
+        status
     }
 
     /// The next pending signal that should interrupt a blocking syscall.
@@ -219,10 +347,11 @@ impl Scheduler {
     /// PID 1 is the exception: it must survive to reap orphans, so only init
     /// may signal itself.
     fn can_signal(&self, sender: Pid, target: Pid) -> Result<(), SignalError> {
-        if self.process(target).is_none() {
-            return Err(SignalError::NoSuchProcess);
-        }
-        if target == INIT_PID && sender != INIT_PID {
+        let target_tgid = self
+            .process(target)
+            .ok_or(SignalError::NoSuchProcess)?
+            .tgid;
+        if !thread::signal_permitted(self.tgid_of(sender), target_tgid) {
             return Err(SignalError::PermissionDenied);
         }
         Ok(())
@@ -439,54 +568,86 @@ pub fn spawn_init(entry: TaskEntry) -> Result<Pid, SpawnError> {
     Ok(pid)
 }
 
-pub fn fork_current(frame: &SyscallFrame) -> Result<Pid, ForkError> {
-    cpu::without_interrupts(|| fork_with_interrupts_disabled(frame))
+pub fn clone_current(
+    frame: &SyscallFrame,
+    request: &CloneRequest,
+    parent_tid_ptr: u64,
+    child_tid_ptr: u64,
+) -> Result<Pid, ForkError> {
+    cpu::without_interrupts(|| {
+        clone_with_interrupts_disabled(frame, request, parent_tid_ptr, child_tid_ptr)
+    })
 }
 
 struct ForkParent {
-    pid: Pid,
+    identity: ParentIdentity,
     resources: Resources,
     signals: SignalState,
-    pgid: Pid,
-    sid: Pid,
     name: [u8; 16],
     cred: Credentials,
     umask: u16,
+    group_exiting: bool,
 }
 
 fn fork_parent() -> Option<ForkParent> {
     current_process_value(|process| {
         Some(ForkParent {
-            pid: process.pid,
+            identity: ParentIdentity {
+                tid: process.pid,
+                tgid: process.tgid,
+                parent: process.parent,
+                pgid: process.pgid,
+                sid: process.sid,
+            },
             resources: Resources {
                 memory: process.memory.clone()?,
                 files: process.files.clone()?,
                 actions: process.actions.clone(),
             },
             signals: SignalState::forked(&process.signals),
-            pgid: process.pgid,
-            sid: process.sid,
             name: process.name,
             cred: process.cred,
             umask: process.umask,
+            group_exiting: process.group_exit.is_some(),
         })
     })
     .flatten()
 }
 
-fn fork_with_interrupts_disabled(frame: &SyscallFrame) -> Result<Pid, ForkError> {
+fn clone_with_interrupts_disabled(
+    frame: &SyscallFrame,
+    request: &CloneRequest,
+    parent_tid_ptr: u64,
+    child_tid_ptr: u64,
+) -> Result<Pid, ForkError> {
     let parent = fork_parent().ok_or(ForkError::NoCurrent)?;
+    if parent.group_exiting {
+        return Err(ForkError::GroupExiting);
+    }
+    thread::child_identity(request, &parent.identity, parent.identity.tid)
+        .map_err(|_| ForkError::Invalid)?;
     let resources = parent
         .resources
-        .derive(Sharing::FORK)
+        .derive(request.sharing)
         .map_err(|_| ForkError::OutOfMemory)?;
     // Mirror the parent's open inodes for the child before it can be scheduled.
     // The VFS lock must not be taken while holding the scheduler lock.
-    let inherited = resources.files.lock().file_nodes();
+    let inherited = if request.sharing.files {
+        alloc::vec::Vec::new()
+    } else {
+        resources.files.lock().file_nodes()
+    };
     for node in &inherited {
         let _ = crate::fs::retain_node(*node);
     }
-    let result = insert_child(parent, resources, frame);
+    let result = insert_child(
+        parent,
+        resources,
+        frame,
+        request,
+        parent_tid_ptr,
+        child_tid_ptr,
+    );
     if result.is_err() {
         for node in inherited {
             let _ = crate::fs::close_node(node);
@@ -499,6 +660,9 @@ fn insert_child(
     parent: ForkParent,
     resources: Resources,
     frame: &SyscallFrame,
+    request: &CloneRequest,
+    parent_tid_ptr: u64,
+    child_tid_ptr: u64,
 ) -> Result<Pid, ForkError> {
     let (slot, pid) = {
         let mut guard = SCHEDULER.lock();
@@ -514,20 +678,24 @@ fn insert_child(
             .map_err(|_| ForkError::PidExhausted)?;
         (slot, pid)
     };
-    let process = Process::new_fork(
-        pid,
-        parent.pid,
-        parent.pgid,
-        parent.sid,
-        resources,
-        cpu::read_fs_base(),
-        parent.signals,
-        frame,
-        parent.name,
-        parent.cred,
-        parent.umask,
-    )
-    .map_err(|_| ForkError::OutOfMemory)?;
+    let identity = thread::child_identity(request, &parent.identity, pid)
+        .map_err(|_| ForkError::Invalid)?;
+    let spec = ChildSpec {
+        identity,
+        fs_base: request.tls.unwrap_or_else(cpu::read_fs_base),
+        signals: parent.signals,
+        name: parent.name,
+        cred: parent.cred,
+        umask: parent.umask,
+        user_rsp: request.new_stack,
+        clear_child_tid: request.child_cleartid.then_some(child_tid_ptr),
+        set_child_tid: request.child_settid.then_some(child_tid_ptr),
+    };
+    let process = Process::new_child(spec, resources, frame)
+        .map_err(|_| ForkError::OutOfMemory)?;
+    if request.parent_settid {
+        let _ = store_tid(parent_tid_ptr, pid);
+    }
     let discarded = {
         let mut guard = SCHEDULER.lock();
         let scheduler = guard.as_mut().ok_or(ForkError::NoCurrent)?;
@@ -542,6 +710,64 @@ fn insert_child(
         return Err(ForkError::QueueFull);
     }
     Ok(pid)
+}
+
+fn store_tid(address: u64, tid: Pid) -> bool {
+    if !current_user_writable(address as usize, core::mem::size_of::<i32>()) {
+        return false;
+    }
+    unsafe { core::ptr::write_unaligned(address as *mut i32, tid as i32) };
+    true
+}
+
+fn futex_wake(_address: u64, _count: u32) -> usize {
+    0
+}
+
+pub fn child_first_run() {
+    let pending = cpu::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let scheduler = guard.as_mut()?;
+        let pid = scheduler.current?;
+        let process = scheduler.process_mut(pid)?;
+        process.set_child_tid.take().map(|address| (address, pid))
+    });
+    if let Some((address, tid)) = pending {
+        let _ = store_tid(address, tid);
+    }
+}
+
+pub fn set_current_clear_child_tid(address: Option<u64>) -> Option<Pid> {
+    current_process_pid_update(|process| process.clear_child_tid = address)
+}
+
+fn current_process_pid_update(update: impl FnOnce(&mut Process)) -> Option<Pid> {
+    cpu::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let scheduler = guard.as_mut()?;
+        let pid = scheduler.current?;
+        let process = scheduler.process_mut(pid)?;
+        update(process);
+        Some(process.pid)
+    })
+}
+
+pub fn release_clear_child_tid() {
+    let pending = cpu::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let scheduler = guard.as_mut()?;
+        let pid = scheduler.current?;
+        let process = scheduler.process_mut(pid)?;
+        let address = process.clear_child_tid.take()?;
+        let references = process.memory.as_ref().map_or(0, Arc::strong_count);
+        Some((address, references))
+    });
+    let Some((address, references)) = pending else {
+        return;
+    };
+    if thread::clear_tid_write_needed(references) && store_tid(address, 0) {
+        let _ = futex_wake(address, 1);
+    }
 }
 
 fn current_process_value<T>(read: impl FnOnce(&Process) -> T) -> Option<T> {
@@ -629,7 +855,33 @@ pub fn send_signal(target: Pid, signal: Signal) -> Result<(), SignalError> {
         let scheduler = guard.as_mut().ok_or(SignalError::NotInitialized)?;
         let sender = scheduler.current.ok_or(SignalError::NoCurrentProcess)?;
         scheduler.can_signal(sender, target)?;
-        scheduler.queue_signal(target, signal, Siginfo::user(signal))
+        let tgid = scheduler.tgid_of(target);
+        scheduler.queue_group_signal(tgid, signal, Siginfo::user(signal))
+    })
+}
+
+pub fn send_signal_to_thread(
+    tgid: Option<Pid>,
+    tid: Pid,
+    signal: Option<Signal>,
+) -> Result<(), SignalError> {
+    cpu::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let scheduler = guard.as_mut().ok_or(SignalError::NotInitialized)?;
+        let sender = scheduler.current.ok_or(SignalError::NoCurrentProcess)?;
+        scheduler.can_signal(sender, tid)?;
+        let target = scheduler.process(tid).ok_or(SignalError::NoSuchProcess)?;
+        if target.state == ProcessState::Zombie || tgid.map_or(false, |tgid| target.tgid != tgid)
+        {
+            return Err(SignalError::NoSuchProcess);
+        }
+        match signal {
+            Some(signal) => {
+                let info = Siginfo::kernel(signal, signal::SI_TKILL, 0);
+                scheduler.queue_signal(tid, signal, info)
+            }
+            None => Ok(()),
+        }
     })
 }
 
@@ -694,23 +946,25 @@ pub fn send_signal_all(signal: Option<Signal>) -> Result<(), SignalError> {
         let mut guard = SCHEDULER.lock();
         let scheduler = guard.as_mut().ok_or(SignalError::NotInitialized)?;
         let sender = scheduler.current.ok_or(SignalError::NoCurrentProcess)?;
+        let sender_tgid = scheduler.tgid_of(sender);
         let mut targets = [None; MAX_PROCESSES];
         let mut count = 0;
         for process in scheduler.processes.iter().flatten() {
-            if process.pid == sender || process.pid == INIT_PID {
+            if process.tgid == sender_tgid || process.tgid == INIT_PID {
+                continue;
+            }
+            if targets[..count].contains(&Some(process.tgid)) {
                 continue;
             }
             if count == MAX_PROCESSES {
                 break;
             }
-            targets[count] = Some(process.pid);
+            targets[count] = Some(process.tgid);
             count += 1;
         }
         if let Some(signal) = signal {
             for target in targets.iter().take(count).flatten() {
-                if scheduler.can_signal(sender, *target).is_ok() {
-                    let _ = scheduler.queue_signal(*target, signal, Siginfo::user(signal));
-                }
+                let _ = scheduler.queue_group_signal(*target, signal, Siginfo::user(signal));
             }
         }
         Ok(())
@@ -726,13 +980,17 @@ pub fn send_signal_to_pgid(pgid: Pid, signal: Signal) {
         let mut targets = [None; MAX_PROCESSES];
         let mut count = 0;
         for process in scheduler.processes.iter().flatten() {
-            if process.pgid == pgid && process.pid != INIT_PID && count < MAX_PROCESSES {
-                targets[count] = Some(process.pid);
+            if process.pgid == pgid
+                && process.tgid != INIT_PID
+                && count < MAX_PROCESSES
+                && !targets[..count].contains(&Some(process.tgid))
+            {
+                targets[count] = Some(process.tgid);
                 count += 1;
             }
         }
         for target in targets.iter().take(count).flatten() {
-            let _ = scheduler.queue_signal(*target, signal, Siginfo::user(signal));
+            let _ = scheduler.queue_group_signal(*target, signal, Siginfo::user(signal));
         }
     });
 }
@@ -779,10 +1037,8 @@ pub fn set_current_pgid(pgid: Pid) -> Result<(), SignalError> {
         let mut guard = SCHEDULER.lock();
         let scheduler = guard.as_mut().ok_or(SignalError::NotInitialized)?;
         let pid = scheduler.current.ok_or(SignalError::NoCurrentProcess)?;
-        let process = scheduler
-            .process_mut(pid)
-            .ok_or(SignalError::NoCurrentProcess)?;
-        process.pgid = pgid;
+        let tgid = scheduler.tgid_of(pid);
+        scheduler.set_group_ids(tgid, Some(pgid), None);
         Ok(())
     })
 }
@@ -792,12 +1048,8 @@ pub fn set_current_sid() -> Result<Pid, SignalError> {
         let mut guard = SCHEDULER.lock();
         let scheduler = guard.as_mut().ok_or(SignalError::NotInitialized)?;
         let pid = scheduler.current.ok_or(SignalError::NoCurrentProcess)?;
-        let process = scheduler
-            .process_mut(pid)
-            .ok_or(SignalError::NoCurrentProcess)?;
-        let tgid = process.tgid;
-        process.pgid = tgid;
-        process.sid = tgid;
+        let tgid = scheduler.tgid_of(pid);
+        scheduler.set_group_ids(tgid, Some(tgid), Some(tgid));
         Ok(tgid)
     })
 }
@@ -822,10 +1074,11 @@ pub fn set_pgid(target: Pid, pgid: Pid) -> Result<(), SignalError> {
     cpu::without_interrupts(|| {
         let mut guard = SCHEDULER.lock();
         let scheduler = guard.as_mut().ok_or(SignalError::NotInitialized)?;
-        let process = scheduler
-            .process_mut(target)
-            .ok_or(SignalError::NoSuchProcess)?;
-        process.pgid = pgid;
+        let tgid = scheduler
+            .process(target)
+            .ok_or(SignalError::NoSuchProcess)?
+            .tgid;
+        scheduler.set_group_ids(tgid, Some(pgid), None);
         Ok(())
     })
 }
@@ -1125,7 +1378,7 @@ fn apply_default_action(signal: Signal) {
     match signal::default_action(signal) {
         DefaultAction::Ignore | DefaultAction::Stop => discard_pending(signal),
         DefaultAction::Terminate | DefaultAction::TerminateCore => {
-            exit_current_status(ExitStatus::Signaled(signal))
+            exit_current_status(ExitStatus::Signaled(signal), true)
         }
     }
 }
@@ -1509,6 +1762,8 @@ pub fn replace_image(
             .process_mut(pid)
             .ok_or(SchedulerError::NoCurrentProcess)?;
         process.fs_base = 0;
+        process.clear_child_tid = None;
+        process.set_child_tid = None;
         cpu::write_fs_base(0);
         Ok(process.memory.replace(memory))
     })
@@ -1540,7 +1795,7 @@ pub fn try_wait(target: WaitTarget) -> WaitResult {
             None => return (WaitResult::NoChild, None),
         };
         let parent = match scheduler.current {
-            Some(parent) => parent,
+            Some(parent) => scheduler.tgid_of(parent),
             None => return (WaitResult::NoChild, None),
         };
         let mut matched = false;
@@ -1549,11 +1804,14 @@ pub fn try_wait(target: WaitTarget) -> WaitResult {
             let Some(process) = process else {
                 continue;
             };
-            if process.parent != Some(parent) || !target.matches(process.pid) {
+            if process.pid != process.tgid
+                || process.parent != Some(parent)
+                || !target.matches(process.pid)
+            {
                 continue;
             }
             matched = true;
-            if process.state == ProcessState::Zombie {
+            if process.state == ProcessState::Zombie && scheduler.group_reapable(process.tgid) {
                 reap = Some(index);
                 break;
             }
@@ -1589,7 +1847,7 @@ pub fn block_on_child(target: WaitTarget) -> Result<(), SchedulerError> {
                     // and a signal may have arrived before registration. Recheck
                     // both while registering so a wakeup cannot be lost; the
                     // caller reaps first and only then reports `EINTR`.
-                    if scheduler.has_zombie_child(pid, target)
+                    if scheduler.has_zombie_child(scheduler.tgid_of(pid), target)
                         || scheduler.interrupting_signal(pid).is_some()
                     {
                         (Ok(()), false)
@@ -1899,16 +2157,21 @@ pub fn set_current_name(name: &[u8; 16]) {
 }
 
 pub fn exit_current(code: i32) -> ! {
-    exit_current_status(ExitStatus::Exited(code))
+    exit_current_status(ExitStatus::Exited(code), false)
+}
+
+pub fn exit_group_current(code: i32) -> ! {
+    exit_current_status(ExitStatus::Exited(code), true)
 }
 
 /// Terminates the running task because of an uncaught signal.
 pub fn exit_current_signaled(signal: Signal) -> ! {
-    exit_current_status(ExitStatus::Signaled(signal))
+    exit_current_status(ExitStatus::Signaled(signal), true)
 }
 
 /// Shared teardown for a normal exit and a fatal signal.
-fn exit_current_status(status: ExitStatus) -> ! {
+fn exit_current_status(status: ExitStatus, group: bool) -> ! {
+    release_clear_child_tid();
     cpu::disable_interrupts();
     // Descriptors are closed as part of exiting, not when the zombie is
     // reaped: a blocked reader must observe end-of-file as soon as the last
@@ -1917,69 +2180,53 @@ fn exit_current_status(status: ExitStatus) -> ! {
     // because a pipe endpoint destructor wakes peers through that same lock.
     let mut orphaned_files: Option<SharedFiles> = None;
     let mut orphaned_memory: Option<Arc<SharedMemory>> = None;
+    let mut summary: Option<(Pid, Pid, thread::ExitRole, ExitStatus)> = None;
     {
         let mut guard = SCHEDULER.lock();
         if let Some(scheduler) = guard.as_mut() {
             if let Some(pid) = scheduler.current {
-                if pid == INIT_PID {
+                let tgid = scheduler.tgid_of(pid);
+                if pid == INIT_PID || (group && tgid == INIT_PID) {
                     panic!("Attempted to kill init!");
                 }
+                let group_in_progress = scheduler
+                    .process(pid)
+                    .map_or(false, |process| process.group_exit.is_some());
+                if group && !group_in_progress {
+                    scheduler.begin_group_exit(tgid, pid, status);
+                }
+                let role = thread::exit_role(
+                    pid == tgid,
+                    thread::live_others(scheduler.members(), tgid, pid),
+                );
+                if tgid == INIT_PID && role.reports_group() {
+                    panic!("Attempted to kill init!");
+                }
+                let status = scheduler
+                    .process(pid)
+                    .and_then(|process| process.group_exit)
+                    .unwrap_or(status);
                 let _ = scheduler.ready.remove(pid);
                 let _ = scheduler.keyboard_waiters.remove(pid);
                 for waiters in scheduler.pipe_waiters.iter_mut() {
                     let _ = waiters.readers.remove(pid);
                     let _ = waiters.writers.remove(pid);
                 }
-                let parent = match scheduler.process_mut(pid) {
-                    Some(process) => {
-                        process.state = ProcessState::Zombie;
-                        process.exit_status = Some(status);
-                        // A zombie only needs its kernel stack, PID and exit
-                        // status until the parent reaps it. Returning the user
-                        // frames now keeps a long-lived unreaped child from
-                        // pinning its whole address space; shared COW pages
-                        // keep the references held by other processes.
-                        orphaned_files = process.files.take();
-                        orphaned_memory = process.memory.take();
-                        process.parent
-                    }
-                    None => None,
-                };
-                let mut parent_alive = false;
-                if let Some(parent_pid) = parent {
-                    if let Some(parent) = scheduler.process_mut(parent_pid) {
-                        if parent.state != ProcessState::Zombie {
-                            parent_alive = true;
-                            if parent.state == ProcessState::Blocked
-                                && parent
-                                    .waiting_for
-                                    .map(|target| target.matches(pid))
-                                    .unwrap_or(false)
-                            {
-                                parent.state = ProcessState::Ready;
-                                parent.waiting_for = None;
-                                let _ = scheduler.ready.push(parent_pid);
-                            }
-                        }
-                    }
-                    if parent_alive {
-                        // Notify the original, live parent only. The orphaned
-                        // children reparented below get no synthetic SIGCHLD,
-                        // so init is never woken for a child it did not fork.
-                        let info = status.child_info(pid);
-                        let _ = scheduler.queue_signal(parent_pid, Signal::CHLD, info);
-                    }
+                if let Some(process) = scheduler.process_mut(pid) {
+                    process.state = ProcessState::Zombie;
+                    process.exit_status = Some(status);
+                    orphaned_files = process.files.take();
+                    orphaned_memory = process.memory.take();
                 }
-                // Every orphan is reparented to PID 1, including zombies that
-                // init will later collect with waitpid.
-                for process in scheduler.processes.iter_mut().flatten() {
-                    if process.parent == Some(pid) {
-                        process.parent = Some(INIT_PID);
-                    }
-                }
-                if !parent_alive {
+                if role.reaps_itself() {
                     let _ = scheduler.reap.push(pid);
                 }
+                let shown = if role.reports_group() {
+                    scheduler.report_group_exit(tgid, status)
+                } else {
+                    status
+                };
+                summary = Some((pid, tgid, role, shown));
             }
         }
     }
@@ -1989,14 +2236,92 @@ fn exit_current_status(status: ExitStatus) -> ! {
         release_file_table(files);
     }
     drop(orphaned_memory);
-    match status {
-        ExitStatus::Exited(code) => crate::kprintln!("process exited with code {}", code),
-        ExitStatus::Signaled(signal) => {
+    match summary {
+        Some((pid, tgid, role, _)) if !role.reports_group() => {
+            crate::kprintln!("thread {} of {} exited", pid, tgid)
+        }
+        Some((_, _, _, ExitStatus::Signaled(signal))) => {
             crate::kprintln!("process terminated by {}", signal.name())
         }
+        Some((_, _, _, ExitStatus::Exited(code))) => {
+            crate::kprintln!("process exited with code {}", code)
+        }
+        None => {}
     }
     schedule();
     cpu::halt_forever()
+}
+
+pub fn collapse_group_for_exec() -> Result<(), SchedulerError> {
+    loop {
+        let (step, retired) = cpu::without_interrupts(|| {
+            let mut guard = SCHEDULER.lock();
+            let Some(scheduler) = guard.as_mut() else {
+                return (Err(SchedulerError::NotInitialized), None);
+            };
+            let Some(pid) = scheduler.current else {
+                return (Err(SchedulerError::NoCurrentProcess), None);
+            };
+            let Some(caller) = scheduler.process(pid) else {
+                return (Err(SchedulerError::NoCurrentProcess), None);
+            };
+            if caller.group_exit.is_some() || caller.signals.pending.contains(Signal::KILL) {
+                return (Err(SchedulerError::Interrupted), None);
+            }
+            let tgid = caller.tgid;
+            if thread::live_others(scheduler.members(), tgid, pid) == 0 {
+                let leader = if thread::exec_takes_leader_pid(pid, tgid) {
+                    scheduler
+                        .processes
+                        .iter()
+                        .position(|slot| slot.as_ref().map_or(false, |p| p.pid == tgid))
+                        .and_then(|slot| scheduler.processes[slot].take())
+                } else {
+                    None
+                };
+                if let Some(process) = scheduler.process_mut(pid) {
+                    if let Some(leader) = leader.as_ref() {
+                        process.parent = leader.parent;
+                        process.exit_signal = leader.exit_signal;
+                        process.pid = tgid;
+                    }
+                }
+                if leader.is_some() {
+                    scheduler.current = Some(tgid);
+                }
+                return (Ok(true), leader);
+            }
+            let mut victims = [None; MAX_PROCESSES];
+            let mut count = 0;
+            for member in scheduler.members() {
+                if thread::is_sibling(&member, tgid, pid) && count < MAX_PROCESSES {
+                    victims[count] = Some(member.tid);
+                    count += 1;
+                }
+            }
+            let kill = Siginfo::kernel(Signal::KILL, signal::SI_KERNEL, 0);
+            for victim in victims.iter().take(count).flatten() {
+                if let Some(process) = scheduler.process_mut(*victim) {
+                    process
+                        .group_exit
+                        .get_or_insert(ExitStatus::Signaled(Signal::KILL));
+                }
+                if !scheduler
+                    .process(*victim)
+                    .map_or(false, |process| process.signals.pending.contains(Signal::KILL))
+                {
+                    let _ = scheduler.queue_signal(*victim, Signal::KILL, kill);
+                }
+            }
+            (Ok(false), None)
+        });
+        drop(retired);
+        match step {
+            Ok(true) => return Ok(()),
+            Ok(false) => yield_now(),
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// Detaches reaped processes and drops them without holding the scheduler lock.

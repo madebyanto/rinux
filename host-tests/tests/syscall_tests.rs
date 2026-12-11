@@ -6,7 +6,7 @@ use hosttest::syscall_abi::{
     EOPNOTSUPP, EPERM, EROFS, ESRCH, ENOTTY, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL,
     F_SETFD, F_SETFL, FD_CLOEXEC, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DSYNC, O_EXCL,
     O_NOFOLLOW, O_NONBLOCK, O_RDONLY, O_RDWR, O_SYNC, O_TRUNC, O_WRONLY, SIGSET_SIZE, SYS_BRK,
-    SYS_CLOSE, SYS_DUP, SYS_DUP2, SYS_DUP3, SYS_EXECVE, SYS_EXIT, SYS_FCNTL, SYS_FORK,
+    SYS_CLONE, SYS_CLOSE, SYS_DUP, SYS_DUP2, SYS_DUP3, SYS_EXECVE, SYS_EXIT, SYS_FCNTL, SYS_FORK,
     SYS_FTRUNCATE, SYS_GETPID, SYS_GETPGID, SYS_GETSID, SYS_IOCTL, SYS_KILL, SYS_LINK,
     SYS_LSEEK, SYS_LSTAT, SYS_MKDIR, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_OPEN, SYS_PIPE,
     SYS_POLL, SYS_PPOLL, SYS_PSELECT6, SYS_READ, SYS_READLINK, SYS_RENAME, SYS_RMDIR,
@@ -20,6 +20,7 @@ use hosttest::syscall_abi::{
     SYS_CHMOD, SYS_FCHMOD, SYS_CHOWN, SYS_FCHOWN, SYS_LCHOWN, SYS_FCHOWNAT, SYS_FCHMODAT,
     SYS_UTIMENSAT, AT_EMPTY_PATH, UTIME_NOW, UTIME_OMIT,
     SYS_ARCH_PRCTL, SYS_GETTID, ARCH_SET_FS, ARCH_GET_FS,
+    SYS_EXIT_GROUP, SYS_SET_TID_ADDRESS, SYS_TGKILL, SYS_TKILL,
 };
 
 #[test]
@@ -299,4 +300,18 @@ fn classifies_thread_syscalls() {
     assert_eq!(ARCH_GET_FS, 0x1003);
     assert_eq!(classify(SYS_ARCH_PRCTL), Some(Syscall::ArchPrctl));
     assert_eq!(classify(SYS_GETTID), Some(Syscall::GetTid));
+}
+
+#[test]
+fn classifies_clone_and_thread_group_syscalls() {
+    assert_eq!(SYS_CLONE, 56);
+    assert_eq!(SYS_TKILL, 200);
+    assert_eq!(SYS_SET_TID_ADDRESS, 218);
+    assert_eq!(SYS_EXIT_GROUP, 231);
+    assert_eq!(SYS_TGKILL, 234);
+    assert_eq!(classify(SYS_CLONE), Some(Syscall::Clone));
+    assert_eq!(classify(SYS_TKILL), Some(Syscall::Tkill));
+    assert_eq!(classify(SYS_SET_TID_ADDRESS), Some(Syscall::SetTidAddress));
+    assert_eq!(classify(SYS_EXIT_GROUP), Some(Syscall::ExitGroup));
+    assert_eq!(classify(SYS_TGKILL), Some(Syscall::Tgkill));
 }

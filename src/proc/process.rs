@@ -5,7 +5,7 @@ use super::signal::{
     default_action, signal_wait_status, DefaultAction, SigAction, SigSet, Siginfo, Signal,
     CLD_DUMPED, CLD_EXITED, CLD_KILLED, NSIG,
 };
-use super::thread::{self, Resources, SharedActions, SharedFiles, SigActions};
+use super::thread::{self, ChildIdentity, Resources, SharedActions, SharedFiles, SigActions};
 use super::wait::WaitTarget;
 use crate::arch::x86_64::syscall::SyscallFrame;
 use crate::fs::fd::FdTable;
@@ -187,6 +187,22 @@ pub struct Process {
     pub name: [u8; 16],
     pub cred: Credentials,
     pub umask: u16,
+    pub exit_signal: Option<Signal>,
+    pub clear_child_tid: Option<u64>,
+    pub set_child_tid: Option<u64>,
+    pub group_exit: Option<ExitStatus>,
+}
+
+pub struct ChildSpec {
+    pub identity: ChildIdentity,
+    pub fs_base: u64,
+    pub signals: SignalState,
+    pub name: [u8; 16],
+    pub cred: Credentials,
+    pub umask: u16,
+    pub user_rsp: Option<u64>,
+    pub clear_child_tid: Option<u64>,
+    pub set_child_tid: Option<u64>,
 }
 
 impl Process {
@@ -226,28 +242,25 @@ impl Process {
             name: [0u8; 16],
             cred: Credentials::root(),
             umask: DEFAULT_UMASK,
+            exit_signal: Some(Signal::CHLD),
+            clear_child_tid: None,
+            set_child_tid: None,
+            group_exit: None,
         })
     }
 
-    pub fn new_fork(
-        pid: Pid,
-        parent: Pid,
-        pgid: Pid,
-        sid: Pid,
+    pub fn new_child(
+        spec: ChildSpec,
         resources: Resources,
-        fs_base: u64,
-        signals: SignalState,
         frame: &SyscallFrame,
-        name: [u8; 16],
-        cred: Credentials,
-        umask: u16,
     ) -> Result<Self, ProcessError> {
         let (mut kernel_stack, kernel_stack_top) = Self::allocate_stack()?;
-        let context = context::prepare_fork_stack(&mut kernel_stack, frame);
+        let context = context::prepare_fork_stack(&mut kernel_stack, frame, spec.user_rsp);
+        let identity = spec.identity;
         Ok(Self {
-            pid,
-            tgid: pid,
-            fs_base,
+            pid: identity.tid,
+            tgid: identity.tgid,
+            fs_base: spec.fs_base,
             state: ProcessState::Ready,
             kernel_stack,
             kernel_stack_top,
@@ -255,16 +268,20 @@ impl Process {
             memory: Some(resources.memory),
             files: Some(resources.files),
             actions: resources.actions,
-            signals,
-            parent: Some(parent),
-            pgid,
-            sid,
+            signals: spec.signals,
+            parent: identity.parent,
+            pgid: identity.pgid,
+            sid: identity.sid,
             waiting_for: None,
             exit_status: None,
             wake_at: None,
-            name,
-            cred,
-            umask,
+            name: spec.name,
+            cred: spec.cred,
+            umask: spec.umask,
+            exit_signal: identity.exit_signal,
+            clear_child_tid: spec.clear_child_tid,
+            set_child_tid: spec.set_child_tid,
+            group_exit: None,
         })
     }
 }

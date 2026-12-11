@@ -28,6 +28,22 @@ pub const SYS_EXECVE: u64 = 59;
 pub const SYS_GETPID: u64 = 39;
 pub const SYS_ARCH_PRCTL: u64 = 158;
 pub const SYS_GETTID: u64 = 186;
+pub const SYS_CLONE: u64 = 56;
+pub const SYS_TKILL: u64 = 200;
+pub const SYS_SET_TID_ADDRESS: u64 = 218;
+pub const SYS_EXIT_GROUP: u64 = 231;
+pub const SYS_TGKILL: u64 = 234;
+pub const CLONE_VM: u64 = 0x0000_0100;
+pub const CLONE_FS: u64 = 0x0000_0200;
+pub const CLONE_FILES: u64 = 0x0000_0400;
+pub const CLONE_SIGHAND: u64 = 0x0000_0800;
+pub const CLONE_PARENT: u64 = 0x0000_8000;
+pub const CLONE_THREAD: u64 = 0x0001_0000;
+pub const CLONE_SETTLS: u64 = 0x0008_0000;
+pub const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
+pub const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+pub const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+pub const CSIGNAL: u64 = 0x0000_00ff;
 pub const ARCH_SET_FS: u64 = 0x1002;
 pub const ARCH_GET_FS: u64 = 0x1003;
 pub const SYS_EXIT: u64 = 60;
@@ -242,6 +258,11 @@ pub enum Syscall {
     Utimensat,
     ArchPrctl,
     GetTid,
+    Clone,
+    SetTidAddress,
+    ExitGroup,
+    Tkill,
+    Tgkill,
 }
 
 pub fn classify(number: u64) -> Option<Syscall> {
@@ -315,6 +336,11 @@ pub fn classify(number: u64) -> Option<Syscall> {
         SYS_UTIMENSAT => Some(Syscall::Utimensat),
         SYS_ARCH_PRCTL => Some(Syscall::ArchPrctl),
         SYS_GETTID => Some(Syscall::GetTid),
+        SYS_CLONE => Some(Syscall::Clone),
+        SYS_SET_TID_ADDRESS => Some(Syscall::SetTidAddress),
+        SYS_EXIT_GROUP => Some(Syscall::ExitGroup),
+        SYS_TKILL => Some(Syscall::Tkill),
+        SYS_TGKILL => Some(Syscall::Tgkill),
         _ => None,
     }
 }

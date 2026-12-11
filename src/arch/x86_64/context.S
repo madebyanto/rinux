@@ -38,6 +38,7 @@ task_start:
 .global fork_child_start
 fork_child_start:
     mov rsp, r12
+    call fork_child_finish
     pop r15
     pop r14
     pop r13

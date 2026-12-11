@@ -84,6 +84,9 @@ pub mod mm {
 }
 #[path = "../../src/syscall/abi.rs"]
 pub mod syscall_abi;
+pub mod syscall {
+    pub use crate::syscall_abi as abi;
+}
 #[path = "../../src/arch/x86_64/descriptor.rs"]
 pub mod descriptor;
 #[path = "../../src/sync/mod.rs"]

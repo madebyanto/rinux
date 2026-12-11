@@ -86,6 +86,11 @@ fn dispatch(frame: &mut SyscallFrame) -> u64 {
         Some(abi::Syscall::Fcntl) => sys_fcntl(arg0, arg1, arg2),
         Some(abi::Syscall::GetPid) => sys_getpid(),
         Some(abi::Syscall::GetTid) => sys_gettid(),
+        Some(abi::Syscall::Clone) => sys_clone(frame, arg0, arg1, arg2, frame.r10, frame.r8),
+        Some(abi::Syscall::SetTidAddress) => sys_set_tid_address(arg0),
+        Some(abi::Syscall::ExitGroup) => sys_exit_group(arg0),
+        Some(abi::Syscall::Tkill) => sys_tkill(arg0, arg1),
+        Some(abi::Syscall::Tgkill) => sys_tgkill(arg0, arg1, arg2),
         Some(abi::Syscall::ArchPrctl) => sys_arch_prctl(arg0, arg1),
         Some(abi::Syscall::Fork) => sys_fork(frame),
         Some(abi::Syscall::Execve) => sys_execve(frame, arg0, arg1, arg2),
@@ -854,7 +859,7 @@ fn sys_fcntl(fd: u64, command: u64, argument: u64) -> u64 {
 }
 
 fn sys_fork(frame: &SyscallFrame) -> u64 {
-    match scheduler::fork_current(frame) {
+    match scheduler::clone_current(frame, &thread::CloneRequest::FORK, 0, 0) {
         Ok(pid) => {
             crate::kprintln!(
                 "fork: parent {} child {}",
@@ -864,6 +869,56 @@ fn sys_fork(frame: &SyscallFrame) -> u64 {
             pid as u64
         }
         Err(error) => fork_errno(error),
+    }
+}
+
+fn sys_clone(
+    frame: &SyscallFrame,
+    flags: u64,
+    newsp: u64,
+    parent_tid: u64,
+    child_tid: u64,
+    tls: u64,
+) -> u64 {
+    let request = match thread::parse_clone(flags, newsp, tls) {
+        Ok(request) => request,
+        Err(thread::CloneError::Invalid) => return abi::errno(abi::EINVAL),
+        Err(thread::CloneError::BadTls) => return abi::errno(abi::EPERM),
+    };
+    let tid_size = size_of::<i32>();
+    if request.parent_settid && !scheduler::current_user_writable(parent_tid as usize, tid_size) {
+        return abi::errno(abi::EFAULT);
+    }
+    if (request.child_settid || request.child_cleartid)
+        && !scheduler::current_user_writable(child_tid as usize, tid_size)
+    {
+        return abi::errno(abi::EFAULT);
+    }
+    if let Some(stack) = request.new_stack {
+        let word = size_of::<u64>() as u64;
+        if stack < word || !scheduler::current_user_writable((stack - word) as usize, word as usize)
+        {
+            return abi::errno(abi::EFAULT);
+        }
+    }
+    match scheduler::clone_current(frame, &request, parent_tid, child_tid) {
+        Ok(tid) => {
+            crate::kprintln!(
+                "clone: parent {} child {} flags {:#x}",
+                scheduler::current_pid().unwrap_or(0),
+                tid,
+                flags
+            );
+            tid as u64
+        }
+        Err(error) => fork_errno(error),
+    }
+}
+
+fn sys_set_tid_address(tidptr: u64) -> u64 {
+    match scheduler::set_current_clear_child_tid(thread::tid_address(tidptr)) {
+        Some(tid) => tid as u64,
+        None => abi::errno(abi::ESRCH),
     }
 }
 
@@ -908,6 +963,10 @@ fn sys_execve(frame: &mut SyscallFrame, path: u64, argv: u64, envp: u64) -> u64 
         Ok(image) => image,
         Err(error) => return load_errno(error),
     };
+    if let Err(error) = scheduler::collapse_group_for_exec() {
+        return scheduler_errno(error);
+    }
+    scheduler::release_clear_child_tid();
     let binfmt_elf::ExecImage {
         entry,
         stack_top,
@@ -1041,20 +1100,59 @@ fn sys_exit(code: u64) -> u64 {
     scheduler::exit_current(code as i32)
 }
 
-fn sys_kill(pid: u64, signal: u64) -> u64 {
-    // The signal argument is an `int`; the ABI leaves the high half
-    // unspecified, so inspect only the low 32 bits.
+fn sys_exit_group(code: u64) -> u64 {
+    scheduler::exit_group_current(code as i32)
+}
+
+fn signal_arg(signal: u64) -> Result<Option<Signal>, u64> {
     let raw_signal = signal as i32;
     if raw_signal < 0 {
+        return Err(abi::errno(abi::EINVAL));
+    }
+    if raw_signal == 0 {
+        return Ok(None);
+    }
+    match u8::try_from(raw_signal).ok().and_then(Signal::from_u8) {
+        Some(signal) => Ok(Some(signal)),
+        None => Err(abi::errno(abi::EINVAL)),
+    }
+}
+
+fn sys_tkill(tid: u64, signal: u64) -> u64 {
+    let tid = tid as i32;
+    if tid <= 0 {
         return abi::errno(abi::EINVAL);
     }
-    let signal = if raw_signal == 0 {
-        None
-    } else {
-        match u8::try_from(raw_signal).ok().and_then(Signal::from_u8) {
-            Some(signal) => Some(signal),
-            None => return abi::errno(abi::EINVAL),
-        }
+    let signal = match signal_arg(signal) {
+        Ok(signal) => signal,
+        Err(error) => return error,
+    };
+    match scheduler::send_signal_to_thread(None, tid as u32, signal) {
+        Ok(()) => 0,
+        Err(error) => signal_errno(error),
+    }
+}
+
+fn sys_tgkill(tgid: u64, tid: u64, signal: u64) -> u64 {
+    let tgid = tgid as i32;
+    let tid = tid as i32;
+    if tgid <= 0 || tid <= 0 {
+        return abi::errno(abi::EINVAL);
+    }
+    let signal = match signal_arg(signal) {
+        Ok(signal) => signal,
+        Err(error) => return error,
+    };
+    match scheduler::send_signal_to_thread(Some(tgid as u32), tid as u32, signal) {
+        Ok(()) => 0,
+        Err(error) => signal_errno(error),
+    }
+}
+
+fn sys_kill(pid: u64, signal: u64) -> u64 {
+    let signal = match signal_arg(signal) {
+        Ok(signal) => signal,
+        Err(error) => return error,
     };
 
     let result = match pid as i32 {
@@ -1063,7 +1161,7 @@ fn sys_kill(pid: u64, signal: u64) -> u64 {
             None => scheduler::check_signal_target(target as u32),
         },
         // No process groups: pid 0 means the calling process.
-        0 => match scheduler::current_pid() {
+        0 => match scheduler::current_tgid() {
             Some(current) => match signal {
                 Some(signal) => scheduler::send_signal(current, signal),
                 None => Ok(()),
@@ -1782,6 +1880,8 @@ fn fork_errno(error: ForkError) -> u64 {
             abi::errno(abi::EAGAIN)
         }
         ForkError::OutOfMemory => abi::errno(abi::ENOMEM),
+        ForkError::Invalid => abi::errno(abi::EINVAL),
+        ForkError::GroupExiting => abi::errno(abi::EAGAIN),
     }
 }
 
@@ -1794,6 +1894,7 @@ fn scheduler_errno(error: SchedulerError) -> u64 {
         SchedulerError::PipeTableFull => abi::errno(abi::ENFILE),
         SchedulerError::InvalidPipe => abi::errno(abi::EBADF),
         SchedulerError::AlreadyInitialized => abi::errno(abi::EIO),
+        SchedulerError::Interrupted => abi::errno(abi::EINTR),
     }
 }
 
