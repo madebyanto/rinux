@@ -363,6 +363,7 @@ impl Inode {
             0x8000 => FileType::Regular,
             0x4000 => FileType::Directory,
             0xA000 => FileType::Symlink,
+            0xC000 => FileType::Socket,
             _ => FileType::Other,
         }
     }

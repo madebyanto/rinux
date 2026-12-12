@@ -65,7 +65,8 @@ fn flag_helpers_follow_msg_semantics() {
     assert!(!should_block(false, MSG_DONTWAIT));
     assert!(flags_supported(MSG_PEEK | MSG_DONTWAIT | MSG_NOSIGNAL));
     assert!(!flags_supported(0x1));
-    assert!(!flags_supported(0x100));
+    assert!(flags_supported(MSG_WAITALL));
+    assert!(!flags_supported(0x2000));
     assert!(raises_sigpipe(0));
     assert!(!raises_sigpipe(MSG_NOSIGNAL));
 }

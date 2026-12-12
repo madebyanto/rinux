@@ -31,8 +31,10 @@ const CACHE_ENTRIES: usize = 16;
 const S_IFREG: u16 = 0x8000;
 const S_IFDIR: u16 = 0x4000;
 const S_IFLNK: u16 = 0xA000;
+const S_IFSOCK: u16 = 0xC000;
 const EXT2_FT_REG_FILE: u8 = 1;
 const EXT2_FT_DIR: u8 = 2;
+const EXT2_FT_SOCK: u8 = 6;
 const EXT2_FT_SYMLINK: u8 = 7;
 const FAST_SYMLINK_MAX: usize = 60;
 
@@ -753,6 +755,32 @@ impl<D: BlockDevice> Ext2<D> {
         mode: u16,
         owner: (u32, u32),
     ) -> Result<NodeId, Ext2Error> {
+        self.create_node(parent, name, S_IFREG | (mode & 0o7777), EXT2_FT_REG_FILE, owner)
+    }
+
+    pub fn create_socket(
+        &mut self,
+        path: &str,
+        mode: u16,
+        owner: (u32, u32),
+    ) -> Result<NodeId, Ext2Error> {
+        self.require_writable()?;
+        if path.len() > MAX_PATH {
+            return Err(Ext2Error::InvalidPath);
+        }
+        let (parent_path, name) = split_parent(path)?;
+        let parent = self.lookup(parent_path)?;
+        self.create_node(parent, name, S_IFSOCK | (mode & 0o7777), EXT2_FT_SOCK, owner)
+    }
+
+    fn create_node(
+        &mut self,
+        parent: NodeId,
+        name: &str,
+        mode: u16,
+        file_type: u8,
+        owner: (u32, u32),
+    ) -> Result<NodeId, Ext2Error> {
         self.require_writable()?;
         let mut parent_inode = self.read_inode(parent)?;
         self.check_directory_mutable(&parent_inode)?;
@@ -773,7 +801,7 @@ impl<D: BlockDevice> Ext2<D> {
                 return Err(error);
             }
         };
-        inode.set_mode(S_IFREG | (mode & 0o7777));
+        inode.set_mode(mode);
         inode.set_uid(owner.0);
         inode.set_gid(owner.1);
         inode.set_links_count(1);
@@ -785,7 +813,7 @@ impl<D: BlockDevice> Ext2<D> {
             let _ = self.free_inode(child, false);
             return Err(error);
         }
-        if let Err(error) = self.add_dir_entry(&mut parent_inode, name, child, EXT2_FT_REG_FILE) {
+        if let Err(error) = self.add_dir_entry(&mut parent_inode, name, child, file_type) {
             let _ = self.free_inode(child, false);
             return Err(error);
         }
@@ -1272,8 +1300,8 @@ impl<D: BlockDevice> Ext2<D> {
                     return Err(Ext2Error::NotEmpty);
                 }
                 replaced_is_dir = true;
-                replaced_file_type = EXT2_FT_DIR;
             }
+            replaced_file_type = inode_file_type(&target_inode);
         }
 
         if old_parent == new_parent {
@@ -2066,6 +2094,7 @@ impl<D: BlockDevice> Ext2<D> {
             let kind = match raw.file_type {
                 1 => FileType::Regular,
                 2 => FileType::Directory,
+                6 => FileType::Socket,
                 7 => FileType::Symlink,
                 _ => FileType::Other,
             };
@@ -2259,6 +2288,7 @@ fn inode_file_type(inode: &Inode) -> u8 {
     match inode.kind() {
         FileType::Directory => EXT2_FT_DIR,
         FileType::Symlink => EXT2_FT_SYMLINK,
+        FileType::Socket => EXT2_FT_SOCK,
         _ => EXT2_FT_REG_FILE,
     }
 }
@@ -2328,6 +2358,15 @@ impl<D: BlockDevice + Send> FileSystem for Ext2<D> {
 
     fn mkdir(&mut self, path: &str, mode: u16, owner: (u32, u32)) -> Result<NodeId, VfsError> {
         Ext2::mkdir(self, path, mode, owner).map_err(VfsError::from)
+    }
+
+    fn create_socket(
+        &mut self,
+        path: &str,
+        mode: u16,
+        owner: (u32, u32),
+    ) -> Result<NodeId, VfsError> {
+        Ext2::create_socket(self, path, mode, owner).map_err(VfsError::from)
     }
 
     fn rmdir(&mut self, path: &str) -> Result<(), VfsError> {

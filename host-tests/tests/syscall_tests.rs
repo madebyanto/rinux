@@ -400,3 +400,13 @@ fn socket_domains_types_flags_and_errors_match_linux() {
     assert_eq!(S_IFSOCK | 0o777, 0o140777);
     assert_eq!((S_IFMT, S_IFIFO, S_IFCHR), (0o170000, 0o010000, 0o020000));
 }
+
+#[test]
+fn defines_connection_setup_constants() {
+    assert_eq!(hosttest::syscall_abi::MSG_WAITALL, 0x100);
+    assert_eq!(hosttest::syscall_abi::AF_UNSPEC, 0);
+    assert_eq!(hosttest::syscall_abi::ENXIO, 6);
+    assert_eq!(hosttest::syscall_abi::EPROTOTYPE, 91);
+    assert_eq!(hosttest::syscall_abi::EADDRINUSE, 98);
+    assert_eq!(hosttest::syscall_abi::ECONNREFUSED, 111);
+}

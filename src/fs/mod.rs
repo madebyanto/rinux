@@ -262,6 +262,18 @@ pub fn mkdir(path: &str, mode: u16, cred: &Credentials) -> Result<NodeId, VfsErr
     vfs.mkdir(path, mode, cred)
 }
 
+pub fn create_socket(path: &str, mode: u16, cred: &Credentials) -> Result<NodeId, VfsError> {
+    let mut guard = VFS.lock();
+    let vfs = guard.as_mut().ok_or(VfsError::NotMounted)?;
+    vfs.create_socket(path, mode, cred)
+}
+
+pub fn lookup_socket(path: &str, cred: &Credentials) -> Result<NodeId, VfsError> {
+    let mut guard = VFS.lock();
+    let vfs = guard.as_mut().ok_or(VfsError::NotMounted)?;
+    vfs.lookup_socket(path, cred)
+}
+
 pub fn rmdir(path: &str, cred: &Credentials) -> Result<(), VfsError> {
     let mut guard = VFS.lock();
     let vfs = guard.as_mut().ok_or(VfsError::NotMounted)?;

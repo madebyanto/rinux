@@ -1721,6 +1721,10 @@ pub fn init_current_stdio() -> Result<(), SchedulerError> {
     .map_err(|_| SchedulerError::NoCurrentProcess)
 }
 
+pub fn current_free_fds() -> Result<usize, FdError> {
+    with_current_files(|files| Ok(files.free_count()))
+}
+
 pub fn current_fd_entry(fd: u32) -> Result<FdEntry, FdError> {
     with_current_files(|files| files.entry(fd))
 }

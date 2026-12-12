@@ -16,7 +16,10 @@ use crate::fs::pipe::{self, PipeDirection};
 use crate::fs::poll;
 use crate::fs::vfs::{File, FileType, VfsError};
 use crate::mm::uaccess;
-use crate::net::unix::{self, RecvOutcome, SendOutcome, SocketRef, SocketType, UnixSocket};
+use crate::net::unix::{
+    self, BlockError, Errno, SendOutcome, SocketRef, SocketType, SocketWeak, UnixAddr, UnixSocket,
+    BIND_TABLE, SOCKADDR_UN_MAX,
+};
 use crate::mm::user_memory::MapError;
 use crate::mm::vma;
 use crate::proc::futex::{self, WaitOutcome};
@@ -26,6 +29,7 @@ use crate::proc::signal::{
 };
 use crate::proc::thread;
 use crate::proc::wait::WaitTarget;
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::mem::size_of;
@@ -102,13 +106,13 @@ fn dispatch(frame: &mut SyscallFrame) -> u64 {
         Some(abi::Syscall::Recvfrom) => {
             sys_recvfrom(arg0, arg1, arg2, frame.r10, frame.r8, frame.r9)
         }
-        Some(abi::Syscall::Connect)
-        | Some(abi::Syscall::Accept)
-        | Some(abi::Syscall::Accept4)
-        | Some(abi::Syscall::Bind)
-        | Some(abi::Syscall::Listen)
-        | Some(abi::Syscall::Getsockname)
-        | Some(abi::Syscall::Getpeername) => abi::errno(abi::ENOSYS),
+        Some(abi::Syscall::Connect) => sys_connect(arg0, arg1, arg2),
+        Some(abi::Syscall::Accept) => sys_accept4(number, arg0, arg1, arg2, 0),
+        Some(abi::Syscall::Accept4) => sys_accept4(number, arg0, arg1, arg2, frame.r10),
+        Some(abi::Syscall::Bind) => sys_bind(arg0, arg1, arg2),
+        Some(abi::Syscall::Listen) => sys_listen(arg0, arg1),
+        Some(abi::Syscall::Getsockname) => sys_getsockname(arg0, arg1, arg2),
+        Some(abi::Syscall::Getpeername) => sys_getpeername(arg0, arg1, arg2),
         Some(abi::Syscall::ArchPrctl) => sys_arch_prctl(arg0, arg1),
         Some(abi::Syscall::Fork) => sys_fork(frame),
         Some(abi::Syscall::Execve) => sys_execve(frame, arg0, arg1, arg2),
@@ -437,6 +441,7 @@ fn user_stat_of(stat: &fs::vfs::Stat) -> UserStat {
         FileType::Directory => 2,
         FileType::CharDevice => 3,
         FileType::Symlink => 4,
+        FileType::Socket => 5,
         FileType::Other => 0,
     };
     UserStat {
@@ -508,6 +513,7 @@ fn sys_stat(path: u64, buffer: u64) -> u64 {
         FileType::Directory => 2,
         FileType::CharDevice => 3,
         FileType::Symlink => 4,
+        FileType::Socket => 5,
         FileType::Other => 0,
     };
     let user_stat = UserStat {
@@ -542,6 +548,7 @@ fn sys_lstat(path: u64, buffer: u64) -> u64 {
         FileType::Directory => 2,
         FileType::CharDevice => 3,
         FileType::Symlink => 4,
+        FileType::Socket => 5,
         FileType::Other => 0,
     };
     let user_stat = UserStat {
@@ -835,49 +842,98 @@ fn raise_sigpipe() {
     let _ = scheduler::raise_current_signal(Signal::PIPE, info);
 }
 
-fn socket_recv(socket: &SocketRef, buf: u64, len: u64, flags: u32, number: u64) -> u64 {
+fn block_errno(error: BlockError<u64>) -> u64 {
+    match error {
+        BlockError::Errno(code) => abi::errno(code),
+        BlockError::Wait(value) => value,
+    }
+}
+
+fn socket_wait(
+    id: usize,
+    direction: PipeDirection,
+    number: u64,
+    restartable: bool,
+    ready: impl FnOnce() -> bool,
+) -> Result<(), u64> {
+    if scheduler::pending_interrupting().is_some() {
+        if restartable {
+            scheduler::note_interrupted_syscall(number, true);
+        }
+        return Err(abi::errno(abi::EINTR));
+    }
+    scheduler::block_on_pipe(id, direction, ready).map_err(scheduler_errno)
+}
+
+fn socket_receive(
+    socket: &SocketRef,
+    buf: u64,
+    len: u64,
+    flags: u32,
+    number: u64,
+) -> Result<unix::Received, u64> {
     if !unix::flags_supported(flags) {
-        return abi::errno(abi::EOPNOTSUPP);
+        return Err(abi::errno(abi::EOPNOTSUPP));
     }
     let len = len as usize;
     if len > 0 && !scheduler::current_user_writable(buf as usize, len) {
-        return abi::errno(abi::EFAULT);
+        return Err(abi::errno(abi::EFAULT));
     }
     let want = len.min(unix::DGRAM_MAX_BYTES);
     let mut bounce: Vec<u8> = Vec::new();
     if bounce.try_reserve_exact(want).is_err() {
-        return abi::errno(abi::ENOMEM);
+        return Err(abi::errno(abi::ENOMEM));
     }
     bounce.resize(want, 0);
-    let block = unix::should_block(UnixSocket::nonblock(socket), flags);
-    loop {
-        match UnixSocket::recv(socket, &mut bounce, flags) {
-            RecvOutcome::Data(count) => {
-                if count > 0 {
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(bounce.as_ptr(), buf as *mut u8, count);
-                    }
-                }
-                return count as u64;
-            }
-            RecvOutcome::Eof => return 0,
-            RecvOutcome::NotConnected => return abi::errno(abi::ENOTCONN),
-            RecvOutcome::WouldBlock => {
-                if !block {
-                    return abi::errno(abi::EAGAIN);
-                }
-                if scheduler::pending_interrupting().is_some() {
-                    scheduler::note_interrupted_syscall(number, true);
-                    return abi::errno(abi::EINTR);
-                }
-                let id = UnixSocket::id(socket);
-                if let Err(error) = scheduler::block_on_pipe(id, PipeDirection::Read, || {
-                    UnixSocket::readable(socket)
-                }) {
-                    return scheduler_errno(error);
+    UnixSocket::receive(
+        socket,
+        flags,
+        len,
+        &mut bounce,
+        |offset, data| {
+            if !data.is_empty() {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        data.as_ptr(),
+                        (buf as usize + offset) as *mut u8,
+                        data.len(),
+                    );
                 }
             }
+        },
+        |received| {
+            let id = UnixSocket::id(socket);
+            socket_wait(id, PipeDirection::Read, number, received == 0, || {
+                UnixSocket::readable(socket)
+            })
+        },
+    )
+    .map_err(block_errno)
+}
+
+fn socket_recv(socket: &SocketRef, buf: u64, len: u64, flags: u32, number: u64) -> u64 {
+    match socket_receive(socket, buf, len, flags, number) {
+        Ok(received) => received.count as u64,
+        Err(error) => error,
+    }
+}
+
+fn send_failure(outcome: SendOutcome, flags: u32) -> u64 {
+    match outcome {
+        SendOutcome::Sent(count) => count as u64,
+        SendOutcome::WouldBlock => abi::errno(abi::EAGAIN),
+        SendOutcome::BrokenPipe => {
+            if unix::raises_sigpipe(flags) {
+                raise_sigpipe();
+            }
+            abi::errno(abi::EPIPE)
         }
+        SendOutcome::NotConnected => abi::errno(abi::ENOTCONN),
+        SendOutcome::TooBig => abi::errno(abi::EMSGSIZE),
+        SendOutcome::NoMemory => abi::errno(abi::ENOMEM),
+        SendOutcome::Refused => abi::errno(abi::ECONNREFUSED),
+        SendOutcome::NotPermitted => abi::errno(abi::EPERM),
+        SendOutcome::WrongType => abi::errno(abi::EPROTOTYPE),
     }
 }
 
@@ -927,29 +983,269 @@ fn socket_send(socket: &SocketRef, buf: u64, len: u64, flags: u32, number: u64) 
                 if !block {
                     return partial(abi::errno(abi::EAGAIN));
                 }
-                if scheduler::pending_interrupting().is_some() {
-                    if sent == 0 {
-                        scheduler::note_interrupted_syscall(number, true);
-                    }
-                    return partial(abi::errno(abi::EINTR));
-                }
-                let id = UnixSocket::id(socket);
-                if let Err(error) = scheduler::block_on_pipe(id, PipeDirection::Write, || {
+                let id = UnixSocket::write_wait_id(socket);
+                if let Err(error) = socket_wait(id, PipeDirection::Write, number, sent == 0, || {
                     UnixSocket::writable(socket, take)
                 }) {
-                    return scheduler_errno(error);
+                    return partial(error);
                 }
             }
-            SendOutcome::BrokenPipe => {
-                if unix::raises_sigpipe(flags) {
-                    raise_sigpipe();
-                }
-                return partial(abi::errno(abi::EPIPE));
-            }
-            SendOutcome::NotConnected => return partial(abi::errno(abi::ENOTCONN)),
-            SendOutcome::TooBig => return abi::errno(abi::EMSGSIZE),
-            SendOutcome::NoMemory => return partial(abi::errno(abi::ENOMEM)),
+            outcome => return partial(send_failure(outcome, flags)),
         }
+    }
+}
+
+fn errno_of(error: VfsError) -> Errno {
+    (vfs_errno(error) as i64).wrapping_neg()
+}
+
+struct SocketNodePin(u32);
+
+impl Drop for SocketNodePin {
+    fn drop(&mut self) {
+        let _ = fs::close_node(self.0);
+    }
+}
+
+fn user_socket_bytes(addr: u64, addrlen: u64) -> Result<([u8; SOCKADDR_UN_MAX], usize), u64> {
+    let length = addrlen as i32;
+    if length < 2 || length as usize > SOCKADDR_UN_MAX {
+        return Err(abi::errno(abi::EINVAL));
+    }
+    let length = length as usize;
+    if !scheduler::current_user_readable(addr as usize, length) {
+        return Err(abi::errno(abi::EFAULT));
+    }
+    let mut raw = [0u8; SOCKADDR_UN_MAX];
+    unsafe {
+        core::ptr::copy_nonoverlapping(addr as *const u8, raw.as_mut_ptr(), length);
+    }
+    Ok((raw, length))
+}
+
+fn user_socket_address(addr: u64, addrlen: u64) -> Result<UnixAddr, u64> {
+    let (raw, length) = user_socket_bytes(addr, addrlen)?;
+    unix::parse_sockaddr_un(&raw[..length]).map_err(abi::errno)
+}
+
+fn resolve_address(kind: SocketType, address: &UnixAddr) -> Result<SocketRef, Errno> {
+    unix::resolve(&BIND_TABLE, kind, address, |path| {
+        let path = core::str::from_utf8(path).map_err(|_| abi::EINVAL)?;
+        let cred = scheduler::current_cred().ok_or(abi::ESRCH)?;
+        fs::lookup_socket(path, &cred).map_err(errno_of)
+    })
+}
+
+struct AddressOutput {
+    addr: u64,
+    addrlen: u64,
+}
+
+impl AddressOutput {
+    fn capacity(&self) -> Result<usize, u64> {
+        let length = self.addrlen as usize;
+        if !scheduler::current_user_readable(length, 4)
+            || !scheduler::current_user_writable(length, 4)
+        {
+            return Err(abi::errno(abi::EFAULT));
+        }
+        let capacity = unsafe { core::ptr::read_unaligned(self.addrlen as *const i32) };
+        if capacity < 0 {
+            return Err(abi::errno(abi::EINVAL));
+        }
+        let span = (capacity as usize).min(SOCKADDR_UN_MAX);
+        if span > 0 && !scheduler::current_user_writable(self.addr as usize, span) {
+            return Err(abi::errno(abi::EFAULT));
+        }
+        Ok(capacity as usize)
+    }
+
+    fn write(&self, raw: &[u8]) -> Result<(), u64> {
+        let count = self.capacity()?.min(raw.len());
+        unsafe {
+            if count > 0 {
+                core::ptr::copy_nonoverlapping(raw.as_ptr(), self.addr as *mut u8, count);
+            }
+            core::ptr::write_unaligned(self.addrlen as *mut u32, raw.len() as u32);
+        }
+        Ok(())
+    }
+
+    fn write_name(&self, name: Option<&UnixAddr>) -> Result<(), u64> {
+        let (raw, _) = unix::serialize_sockaddr_un(name.unwrap_or(&UnixAddr::Unnamed));
+        self.write(&raw)
+    }
+}
+
+fn sys_bind(fd: u64, addr: u64, addrlen: u64) -> u64 {
+    let socket = match socket_entry(fd) {
+        Ok(socket) => socket,
+        Err(error) => return error,
+    };
+    let address = match user_socket_address(addr, addrlen) {
+        Ok(address) => address,
+        Err(error) => return error,
+    };
+    let cred = match scheduler::current_cred() {
+        Some(cred) => cred,
+        None => return abi::errno(abi::ESRCH),
+    };
+    let outcome = UnixSocket::bind(&socket, &BIND_TABLE, address, |path| {
+        let path = core::str::from_utf8(path).map_err(|_| abi::EINVAL)?;
+        let mode = scheduler::current_apply_umask(0o777);
+        match fs::create_socket(path, mode, &cred) {
+            Ok(node) => Ok((node, Box::new(SocketNodePin(node)) as unix::NodePin)),
+            Err(VfsError::AlreadyExists) => Err(abi::EADDRINUSE),
+            Err(error) => Err(errno_of(error)),
+        }
+    });
+    match outcome {
+        Ok(()) => 0,
+        Err(code) => abi::errno(code),
+    }
+}
+
+fn sys_listen(fd: u64, backlog: u64) -> u64 {
+    let socket = match socket_entry(fd) {
+        Ok(socket) => socket,
+        Err(error) => return error,
+    };
+    match UnixSocket::listen(&socket, backlog as u32) {
+        Ok(()) => 0,
+        Err(code) => abi::errno(code),
+    }
+}
+
+fn sys_connect(fd: u64, addr: u64, addrlen: u64) -> u64 {
+    let socket = match socket_entry(fd) {
+        Ok(socket) => socket,
+        Err(error) => return error,
+    };
+    let (raw, length) = match user_socket_bytes(addr, addrlen) {
+        Ok(bytes) => bytes,
+        Err(error) => return error,
+    };
+    let kind = UnixSocket::kind(&socket);
+    if kind == SocketType::Datagram
+        && unix::sockaddr_family(&raw[..length]) == Some(abi::AF_UNSPEC)
+    {
+        UnixSocket::disconnect_datagram(&socket);
+        return 0;
+    }
+    let address = match unix::parse_sockaddr_un(&raw[..length]) {
+        Ok(address) => address,
+        Err(code) => return abi::errno(code),
+    };
+    if kind == SocketType::Datagram {
+        let outcome = resolve_address(kind, &address)
+            .and_then(|target| UnixSocket::connect_datagram(&socket, &target));
+        return match outcome {
+            Ok(()) => 0,
+            Err(code) => abi::errno(code),
+        };
+    }
+    let outcome = UnixSocket::connect_stream(
+        &socket,
+        || resolve_address(kind, &address),
+        || {
+            let id = scheduler::allocate_pipe().map_err(scheduler_errno)?;
+            Ok(UnixSocket::new(id, SocketType::Stream, false))
+        },
+        |id, listener: SocketWeak| {
+            socket_wait(id, PipeDirection::Write, abi::SYS_CONNECT, true, || {
+                listener
+                    .upgrade()
+                    .map_or(true, |listener| UnixSocket::connectable(&listener))
+            })
+        },
+    );
+    match outcome {
+        Ok(()) => 0,
+        Err(error) => block_errno(error),
+    }
+}
+
+fn sys_accept4(number: u64, fd: u64, addr: u64, addrlen: u64, flags: u64) -> u64 {
+    let flags = u64::from(flags as u32);
+    if flags & !(abi::SOCK_NONBLOCK | abi::SOCK_CLOEXEC) != 0 {
+        return abi::errno(abi::EINVAL);
+    }
+    let listener = match socket_entry(fd) {
+        Ok(socket) => socket,
+        Err(error) => return error,
+    };
+    let output = if addr != 0 {
+        let output = AddressOutput { addr, addrlen };
+        if let Err(error) = output.capacity() {
+            return error;
+        }
+        Some(output)
+    } else {
+        None
+    };
+    match scheduler::current_free_fds() {
+        Ok(0) => return abi::errno(abi::EMFILE),
+        Ok(_) => {}
+        Err(error) => return fd_errno(error),
+    }
+    let server = loop {
+        match UnixSocket::try_accept(&listener) {
+            Ok(Some(server)) => break server,
+            Ok(None) => {}
+            Err(code) => return abi::errno(code),
+        }
+        if UnixSocket::nonblock(&listener) {
+            return abi::errno(abi::EAGAIN);
+        }
+        let id = UnixSocket::id(&listener);
+        if let Err(error) = socket_wait(id, PipeDirection::Read, number, true, || {
+            UnixSocket::acceptable(&listener)
+        }) {
+            return error;
+        }
+    };
+    UnixSocket::set_nonblock(&server, flags & abi::SOCK_NONBLOCK != 0);
+    let new_fd = match scheduler::current_install_socket(&server, flags & abi::SOCK_CLOEXEC != 0) {
+        Ok(new_fd) => new_fd,
+        Err(error) => {
+            UnixSocket::requeue(&listener, server);
+            return fd_errno(error);
+        }
+    };
+    if let Some(output) = output {
+        let name = UnixSocket::peer_name(&server).ok().flatten();
+        if let Err(error) = output.write_name(name.as_deref()) {
+            let _ = sys_close(new_fd as u64);
+            return error;
+        }
+    }
+    new_fd as u64
+}
+
+fn sys_getsockname(fd: u64, addr: u64, addrlen: u64) -> u64 {
+    let socket = match socket_entry(fd) {
+        Ok(socket) => socket,
+        Err(error) => return error,
+    };
+    let name = UnixSocket::local_name(&socket);
+    match (AddressOutput { addr, addrlen }).write_name(name.as_deref()) {
+        Ok(()) => 0,
+        Err(error) => error,
+    }
+}
+
+fn sys_getpeername(fd: u64, addr: u64, addrlen: u64) -> u64 {
+    let socket = match socket_entry(fd) {
+        Ok(socket) => socket,
+        Err(error) => return error,
+    };
+    let name = match UnixSocket::peer_name(&socket) {
+        Ok(name) => name,
+        Err(code) => return abi::errno(code),
+    };
+    match (AddressOutput { addr, addrlen }).write_name(name.as_deref()) {
+        Ok(()) => 0,
+        Err(error) => error,
     }
 }
 
@@ -1011,19 +1307,73 @@ fn sys_shutdown(fd: u64, how: u64) -> u64 {
     }
 }
 
-fn sys_sendto(fd: u64, buf: u64, len: u64, flags: u64, dest: u64, _addrlen: u64) -> u64 {
+fn sys_sendto(fd: u64, buf: u64, len: u64, flags: u64, dest: u64, addrlen: u64) -> u64 {
     let socket = match socket_entry(fd) {
         Ok(socket) => socket,
         Err(error) => return error,
     };
-    if dest != 0 {
+    if dest == 0 {
+        return socket_send(&socket, buf, len, flags as u32, abi::SYS_SENDTO);
+    }
+    if UnixSocket::kind(&socket) == SocketType::Stream {
         return if UnixSocket::state(&socket) == unix::ConnState::Connected {
             abi::errno(abi::EISCONN)
         } else {
             abi::errno(abi::EOPNOTSUPP)
         };
     }
-    socket_send(&socket, buf, len, flags as u32, abi::SYS_SENDTO)
+    socket_send_to(&socket, buf, len, flags as u32, dest, addrlen)
+}
+
+fn socket_send_to(
+    socket: &SocketRef,
+    buf: u64,
+    len: u64,
+    flags: u32,
+    dest: u64,
+    addrlen: u64,
+) -> u64 {
+    if !unix::flags_supported(flags) {
+        return abi::errno(abi::EOPNOTSUPP);
+    }
+    let address = match user_socket_address(dest, addrlen) {
+        Ok(address) => address,
+        Err(error) => return error,
+    };
+    let len = len as usize;
+    if len > unix::DGRAM_MAX_BYTES {
+        return abi::errno(abi::EMSGSIZE);
+    }
+    if len > 0 && !scheduler::current_user_readable(buf as usize, len) {
+        return abi::errno(abi::EFAULT);
+    }
+    let mut data: Vec<u8> = Vec::new();
+    if data.try_reserve_exact(len).is_err() {
+        return abi::errno(abi::ENOMEM);
+    }
+    data.resize(len, 0);
+    if len > 0 {
+        unsafe {
+            core::ptr::copy_nonoverlapping(buf as *const u8, data.as_mut_ptr(), len);
+        }
+    }
+    let outcome = UnixSocket::send_datagram_to(
+        socket,
+        &data,
+        flags,
+        || resolve_address(SocketType::Datagram, &address),
+        |id, target: SocketWeak| {
+            socket_wait(id, PipeDirection::Write, abi::SYS_SENDTO, true, || {
+                target
+                    .upgrade()
+                    .map_or(true, |target| UnixSocket::has_space(&target, len))
+            })
+        },
+    );
+    match outcome {
+        Ok(outcome) => send_failure(outcome, flags),
+        Err(error) => block_errno(error),
+    }
 }
 
 fn sys_recvfrom(fd: u64, buf: u64, len: u64, flags: u64, src: u64, addrlen: u64) -> u64 {
@@ -1031,14 +1381,26 @@ fn sys_recvfrom(fd: u64, buf: u64, len: u64, flags: u64, src: u64, addrlen: u64)
         Ok(socket) => socket,
         Err(error) => return error,
     };
-    if src != 0 && (addrlen == 0 || !scheduler::current_user_writable(addrlen as usize, 4)) {
-        return abi::errno(abi::EFAULT);
+    let output = AddressOutput { addr: src, addrlen };
+    if src != 0 {
+        if let Err(error) = output.capacity() {
+            return error;
+        }
     }
-    let result = socket_recv(&socket, buf, len, flags as u32, abi::SYS_RECVFROM);
-    if src != 0 && (result as i64) >= 0 {
-        unsafe { core::ptr::write_unaligned(addrlen as *mut u32, 0) };
+    let received = match socket_receive(&socket, buf, len, flags as u32, abi::SYS_RECVFROM) {
+        Ok(received) => received,
+        Err(error) => return error,
+    };
+    if src != 0 {
+        let written = match (UnixSocket::kind(&socket), received.source.as_deref()) {
+            (SocketType::Datagram, Some(name)) => output.write_name(Some(name)),
+            _ => output.write(&[]),
+        };
+        if let Err(error) = written {
+            return error;
+        }
     }
-    result
+    received.count as u64
 }
 
 fn sys_pipe(fds: u64) -> u64 {
@@ -2368,6 +2730,8 @@ fn vfs_errno(error: VfsError) -> u64 {
         VfsError::Permission => abi::errno(abi::EPERM),
         VfsError::Access => abi::errno(abi::EACCES),
         VfsError::Loop => abi::errno(abi::ELOOP),
+        VfsError::NoSuchDevice => abi::errno(abi::ENXIO),
+        VfsError::NotSocket => abi::errno(abi::ECONNREFUSED),
     }
 }
 
@@ -2452,7 +2816,11 @@ fn fd_poll_revents(entry: &FdEntry, events: i16) -> (i16, bool, PollSubs) {
             let want_in = events & (poll::POLLIN | poll::POLLRDNORM) != 0;
             let want_out = events & (poll::POLLOUT | poll::POLLWRNORM) != 0;
             let wait_in = if r == 0 && want_in { Some((id, PipeDirection::Read)) } else { None };
-            let wait_out = if r == 0 && want_out { Some((id, PipeDirection::Write)) } else { None };
+            let wait_out = if r == 0 && want_out {
+                Some((UnixSocket::write_wait_id(socket), PipeDirection::Write))
+            } else {
+                None
+            };
             (r, false, [wait_in, wait_out])
         }
     }
@@ -2948,6 +3316,7 @@ fn filetype_to_dtype(kind: FileType) -> u8 {
         FileType::Directory => 4,
         FileType::CharDevice => 2,
         FileType::Symlink => 10,
+        FileType::Socket => 12,
         FileType::Other => 0,
     }
 }

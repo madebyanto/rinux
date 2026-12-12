@@ -277,6 +277,15 @@ impl FileSystem for ProcFs {
         Err(VfsError::ReadOnly)
     }
 
+    fn create_socket(
+        &mut self,
+        _path: &str,
+        _mode: u16,
+        _owner: (u32, u32),
+    ) -> Result<NodeId, VfsError> {
+        Err(VfsError::ReadOnly)
+    }
+
     fn rmdir(&mut self, _path: &str) -> Result<(), VfsError> {
         Err(VfsError::ReadOnly)
     }

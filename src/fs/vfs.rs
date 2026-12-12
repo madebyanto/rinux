@@ -41,6 +41,7 @@ pub enum FileType {
     Directory,
     CharDevice,
     Symlink,
+    Socket,
     Other,
 }
 
@@ -123,6 +124,8 @@ pub enum VfsError {
     Permission,
     Access,
     Loop,
+    NoSuchDevice,
+    NotSocket,
 }
 
 pub trait FileSystem: Send {
@@ -140,6 +143,16 @@ pub trait FileSystem: Send {
     }
 
     fn mkdir(&mut self, path: &str, mode: u16, owner: (u32, u32)) -> Result<NodeId, VfsError> {
+        let _ = (path, mode, owner);
+        Err(VfsError::Unsupported)
+    }
+
+    fn create_socket(
+        &mut self,
+        path: &str,
+        mode: u16,
+        owner: (u32, u32),
+    ) -> Result<NodeId, VfsError> {
         let _ = (path, mode, owner);
         Err(VfsError::Unsupported)
     }
@@ -516,14 +529,71 @@ impl Vfs {
     pub fn open(&mut self, path: &str, cred: &Credentials) -> Result<File, VfsError> {
         let resolved = self.walk_path(path, true, cred)?;
         let (mount_id, rel) = self.mount_table.resolve(&resolved).ok_or(VfsError::NotMounted)?;
+        let fs = self
+            .filesystems
+            .get_mut(&mount_id)
+            .ok_or(VfsError::NotMounted)?;
+        let local = fs.open(&rel)?;
+        if fs.stat(local)?.kind == FileType::Socket {
+            return Err(VfsError::NoSuchDevice);
+        }
+        let global = mount::encode_node(mount_id, local).map_err(|_| VfsError::Unsupported)?;
+        self.retain(global);
+        Ok(File::new(global))
+    }
+
+    pub fn create_socket(
+        &mut self,
+        path: &str,
+        mode: u16,
+        cred: &Credentials,
+    ) -> Result<NodeId, VfsError> {
+        if path.is_empty() || path.ends_with('/') {
+            return Err(VfsError::NotFound);
+        }
+        let resolved = self.walk_path(path, false, cred)?;
+        if self.mount_table.is_mount_point(&resolved) {
+            return Err(VfsError::AlreadyExists);
+        }
+        let (mount_id, rel) = self.mount_table.resolve(&resolved).ok_or(VfsError::NotMounted)?;
+        match self
+            .filesystems
+            .get_mut(&mount_id)
+            .ok_or(VfsError::NotMounted)?
+            .open(&rel)
+        {
+            Ok(_) => return Err(VfsError::AlreadyExists),
+            Err(VfsError::NotFound) => {}
+            Err(error) => return Err(error),
+        }
+        self.check_parent_write_exec(&resolved, cred)?;
+        let owner = (cred.euid, cred.egid);
         let local = self
             .filesystems
             .get_mut(&mount_id)
             .ok_or(VfsError::NotMounted)?
-            .open(&rel)?;
+            .create_socket(&rel, mode, owner)?;
         let global = mount::encode_node(mount_id, local).map_err(|_| VfsError::Unsupported)?;
         self.retain(global);
-        Ok(File::new(global))
+        Ok(global)
+    }
+
+    pub fn lookup_socket(&mut self, path: &str, cred: &Credentials) -> Result<NodeId, VfsError> {
+        let resolved = self.walk_path(path, true, cred)?;
+        let (mount_id, rel) = self.mount_table.resolve(&resolved).ok_or(VfsError::NotMounted)?;
+        let fs = self
+            .filesystems
+            .get_mut(&mount_id)
+            .ok_or(VfsError::NotMounted)?;
+        let local = fs.open(&rel)?;
+        let stat = fs.stat(local)?;
+        if !cred.check_access(stat.mode, stat.uid, stat.gid, cred::MAY_WRITE, false) {
+            return Err(VfsError::Access);
+        }
+        if stat.kind != FileType::Socket {
+            return Err(VfsError::NotSocket);
+        }
+        mount::encode_node(mount_id, local).map_err(|_| VfsError::Unsupported)
     }
 
     pub fn open_with_flags(
@@ -549,9 +619,16 @@ impl Vfs {
         };
         match existing {
             Some(stat) => {
+                if stat.kind == FileType::Socket && flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL
+                {
+                    return Err(VfsError::AlreadyExists);
+                }
                 let mask = access_mask_for(flags);
                 if !cred.check_access(stat.mode, stat.uid, stat.gid, mask, false) {
                     return Err(VfsError::Access);
+                }
+                if stat.kind == FileType::Socket {
+                    return Err(VfsError::NoSuchDevice);
                 }
             }
             None => {
@@ -1122,6 +1199,8 @@ impl core::fmt::Display for VfsError {
             VfsError::Permission => write!(formatter, "operation not permitted"),
             VfsError::Access => write!(formatter, "permission denied"),
             VfsError::Loop => write!(formatter, "too many symbolic links"),
+            VfsError::NoSuchDevice => write!(formatter, "no such device or address"),
+            VfsError::NotSocket => write!(formatter, "not a socket"),
         }
     }
 }

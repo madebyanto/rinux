@@ -47,6 +47,8 @@ pub const SYS_GETSOCKNAME: u64 = 51;
 pub const SYS_GETPEERNAME: u64 = 52;
 pub const SYS_SOCKETPAIR: u64 = 53;
 pub const SYS_ACCEPT4: u64 = 288;
+#[allow(dead_code)]
+pub const AF_UNSPEC: u16 = 0;
 pub const AF_UNIX: u64 = 1;
 #[allow(dead_code)]
 pub const AF_LOCAL: u64 = 1;
@@ -64,6 +66,7 @@ pub const SHUT_WR: u32 = 1;
 pub const SHUT_RDWR: u32 = 2;
 pub const MSG_PEEK: u32 = 0x02;
 pub const MSG_DONTWAIT: u32 = 0x40;
+pub const MSG_WAITALL: u32 = 0x100;
 pub const MSG_NOSIGNAL: u32 = 0x4000;
 #[allow(dead_code)]
 pub const S_IFMT: u32 = 0o170000;
@@ -159,6 +162,8 @@ pub const UTIME_OMIT: i64 = (1 << 30) - 2;
 
 pub const EPERM: i64 = 1;
 pub const ENOENT: i64 = 2;
+#[allow(dead_code)]
+pub const ENXIO: i64 = 6;
 pub const E2BIG: i64 = 7;
 pub const ENOEXEC: i64 = 8;
 pub const ECHILD: i64 = 10;
@@ -192,16 +197,15 @@ pub const ENOTTY: i64 = 25;
 pub const ETIMEDOUT: i64 = 110;
 pub const ENOTSOCK: i64 = 88;
 pub const EMSGSIZE: i64 = 90;
+pub const EPROTOTYPE: i64 = 91;
 pub const EPROTONOSUPPORT: i64 = 93;
 pub const ESOCKTNOSUPPORT: i64 = 94;
 pub const EAFNOSUPPORT: i64 = 97;
-#[allow(dead_code)]
 pub const EADDRINUSE: i64 = 98;
 #[allow(dead_code)]
 pub const EADDRNOTAVAIL: i64 = 99;
 pub const EISCONN: i64 = 106;
 pub const ENOTCONN: i64 = 107;
-#[allow(dead_code)]
 pub const ECONNREFUSED: i64 = 111;
 
 /// `open` flags live in the VFS layer so filesystem code can use them too.

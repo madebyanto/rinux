@@ -1,6 +1,7 @@
 use super::vfs::{
     DirCursor, DirEntry, FileSystem, FileType, NodeId, Stat, VfsError, O_CREAT, O_EXCL, O_TRUNC,
 };
+use crate::syscall::abi::S_IFSOCK;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -145,7 +146,11 @@ impl FileSystem for TmpFs {
         Ok(Stat {
             node,
             size: inode.data.len() as u64,
-            mode: inode.mode,
+            mode: if inode.kind == FileType::Socket {
+                inode.mode | S_IFSOCK as u16
+            } else {
+                inode.mode
+            },
             kind: inode.kind,
             uid: inode.uid,
             gid: inode.gid,
@@ -261,6 +266,39 @@ impl FileSystem for TmpFs {
             entries: Vec::new(),
             parent: parent_ino,
             nlink: 2,
+            unlinked: false,
+            atime: 0,
+            mtime: 0,
+        });
+        self.inodes.get_mut(&parent_ino).unwrap().entries.push((name_owned, ino));
+        Ok(ino)
+    }
+
+    fn create_socket(
+        &mut self,
+        path: &str,
+        mode: u16,
+        owner: (u32, u32),
+    ) -> Result<NodeId, VfsError> {
+        let segs = Self::segs(path);
+        if segs.is_empty() { return Err(VfsError::AlreadyExists); }
+        let (parent_ino, name) = self.walk_parent(&segs)?;
+        {
+            let parent = self.inodes.get(&parent_ino).ok_or(VfsError::NotFound)?;
+            if parent.kind != FileType::Directory { return Err(VfsError::NotDirectory); }
+            if parent.entries.iter().any(|(n, _)| n == name) { return Err(VfsError::AlreadyExists); }
+        }
+        let ino = self.alloc();
+        let name_owned = String::from(name);
+        self.inodes.insert(ino, TmpInode {
+            mode: mode & 0o7777,
+            uid: owner.0,
+            gid: owner.1,
+            kind: FileType::Socket,
+            data: Vec::new(),
+            entries: Vec::new(),
+            parent: parent_ino,
+            nlink: 1,
             unlinked: false,
             atime: 0,
             mtime: 0,
