@@ -11,6 +11,13 @@ pub mod arch {
             static ACTIVE_ROOT: AtomicUsize = AtomicUsize::new(0);
             static INVLPG_COUNT: AtomicUsize = AtomicUsize::new(0);
 
+            pub fn without_interrupts<F, R>(function: F) -> R
+            where
+                F: FnOnce() -> R,
+            {
+                function()
+            }
+
             pub fn read_cr3() -> u64 {
                 ACTIVE_ROOT.load(Ordering::SeqCst) as u64
             }
@@ -97,6 +104,7 @@ pub mod sync;
 pub mod cmdline;
 
 pub mod fs;
+pub mod net;
 #[path = "../../src/proc/wait.rs"]
 pub mod wait;
 #[path = "../../src/proc/wait_queue.rs"]

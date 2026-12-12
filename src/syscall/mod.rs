@@ -16,6 +16,7 @@ use crate::fs::pipe::{self, PipeDirection};
 use crate::fs::poll;
 use crate::fs::vfs::{File, FileType, VfsError};
 use crate::mm::uaccess;
+use crate::net::unix::{self, RecvOutcome, SendOutcome, SocketRef, SocketType, UnixSocket};
 use crate::mm::user_memory::MapError;
 use crate::mm::vma;
 use crate::proc::futex::{self, WaitOutcome};
@@ -93,6 +94,21 @@ fn dispatch(frame: &mut SyscallFrame) -> u64 {
         Some(abi::Syscall::Tkill) => sys_tkill(arg0, arg1),
         Some(abi::Syscall::Tgkill) => sys_tgkill(arg0, arg1, arg2),
         Some(abi::Syscall::Futex) => sys_futex(arg0, arg1, arg2, frame.r10, frame.r8, frame.r9),
+        Some(abi::Syscall::Fstat) => sys_fstat(arg0, arg1),
+        Some(abi::Syscall::Socket) => sys_socket(arg0, arg1, arg2),
+        Some(abi::Syscall::Socketpair) => sys_socketpair(arg0, arg1, arg2, frame.r10),
+        Some(abi::Syscall::Shutdown) => sys_shutdown(arg0, arg1),
+        Some(abi::Syscall::Sendto) => sys_sendto(arg0, arg1, arg2, frame.r10, frame.r8, frame.r9),
+        Some(abi::Syscall::Recvfrom) => {
+            sys_recvfrom(arg0, arg1, arg2, frame.r10, frame.r8, frame.r9)
+        }
+        Some(abi::Syscall::Connect)
+        | Some(abi::Syscall::Accept)
+        | Some(abi::Syscall::Accept4)
+        | Some(abi::Syscall::Bind)
+        | Some(abi::Syscall::Listen)
+        | Some(abi::Syscall::Getsockname)
+        | Some(abi::Syscall::Getpeername) => abi::errno(abi::ENOSYS),
         Some(abi::Syscall::ArchPrctl) => sys_arch_prctl(arg0, arg1),
         Some(abi::Syscall::Fork) => sys_fork(frame),
         Some(abi::Syscall::Execve) => sys_execve(frame, arg0, arg1, arg2),
@@ -213,6 +229,7 @@ fn sys_read(fd: u64, buf: u64, len: u64) -> u64 {
             state.offset += count as u64;
             count as u64
         }
+        FdEntry::Socket(socket) => socket_recv(&socket, buf, len, 0, abi::SYS_READ),
         FdEntry::Pipe(end) => {
             if len == 0 {
                 return 0;
@@ -311,6 +328,7 @@ fn sys_write(fd: u64, buf: u64, len: u64) -> u64 {
                 count as u64
             }
         }
+        FdEntry::Socket(socket) => socket_send(&socket, buf, len, 0, abi::SYS_WRITE),
         FdEntry::Pipe(end) => {
             if len == 0 {
                 return 0;
@@ -411,6 +429,62 @@ fn sys_close(fd: u64) -> u64 {
         Ok(None) => 0,
         Err(error) => fd_errno(error),
     }
+}
+
+fn user_stat_of(stat: &fs::vfs::Stat) -> UserStat {
+    let kind = match stat.kind {
+        FileType::Regular => 1,
+        FileType::Directory => 2,
+        FileType::CharDevice => 3,
+        FileType::Symlink => 4,
+        FileType::Other => 0,
+    };
+    UserStat {
+        ino: stat.node,
+        mode: stat.mode as u32,
+        size: stat.size,
+        kind,
+        pad: 0,
+    }
+}
+
+fn sys_fstat(fd: u64, buffer: u64) -> u64 {
+    let entry = match scheduler::current_fd_entry(fd as u32) {
+        Ok(entry) => entry,
+        Err(error) => return fd_errno(error),
+    };
+    let user_stat = match &entry {
+        FdEntry::File(file) => match fs::stat_node(file.node) {
+            Ok(stat) => user_stat_of(&stat),
+            Err(error) => return vfs_errno(error),
+        },
+        FdEntry::Socket(_) => UserStat {
+            ino: 0,
+            mode: abi::S_IFSOCK | 0o777,
+            size: 0,
+            kind: 5,
+            pad: 0,
+        },
+        FdEntry::Pipe(_) => UserStat {
+            ino: 0,
+            mode: abi::S_IFIFO | 0o600,
+            size: 0,
+            kind: 6,
+            pad: 0,
+        },
+        FdEntry::Keyboard | FdEntry::Console => UserStat {
+            ino: 0,
+            mode: abi::S_IFCHR | 0o620,
+            size: 0,
+            kind: 3,
+            pad: 0,
+        },
+    };
+    if !scheduler::current_user_writable(buffer as usize, size_of::<UserStat>()) {
+        return abi::errno(abi::EFAULT);
+    }
+    unsafe { core::ptr::write_unaligned(buffer as *mut UserStat, user_stat) };
+    0
 }
 
 fn sys_stat(path: u64, buffer: u64) -> u64 {
@@ -733,6 +807,240 @@ fn sys_sync() -> u64 {
     }
 }
 
+const SOCKET_CHUNK: usize = 16 * 1024;
+
+fn socket_entry(fd: u64) -> Result<SocketRef, u64> {
+    match scheduler::current_fd_entry(fd as u32) {
+        Ok(FdEntry::Socket(socket)) => Ok(socket),
+        Ok(_) => Err(abi::errno(abi::ENOTSOCK)),
+        Err(error) => Err(fd_errno(error)),
+    }
+}
+
+fn socket_status_flags(socket: &SocketRef, command: u64, argument: u64) -> u64 {
+    if command == abi::F_GETFL {
+        let nonblock = if UnixSocket::nonblock(socket) {
+            abi::O_NONBLOCK
+        } else {
+            0
+        };
+        return (abi::O_RDWR | nonblock) as u64;
+    }
+    UnixSocket::set_nonblock(socket, argument as u32 & abi::O_NONBLOCK != 0);
+    0
+}
+
+fn raise_sigpipe() {
+    let info = signal::Siginfo::kernel(Signal::PIPE, signal::SI_KERNEL, 0);
+    let _ = scheduler::raise_current_signal(Signal::PIPE, info);
+}
+
+fn socket_recv(socket: &SocketRef, buf: u64, len: u64, flags: u32, number: u64) -> u64 {
+    if !unix::flags_supported(flags) {
+        return abi::errno(abi::EOPNOTSUPP);
+    }
+    let len = len as usize;
+    if len > 0 && !scheduler::current_user_writable(buf as usize, len) {
+        return abi::errno(abi::EFAULT);
+    }
+    let want = len.min(unix::DGRAM_MAX_BYTES);
+    let mut bounce: Vec<u8> = Vec::new();
+    if bounce.try_reserve_exact(want).is_err() {
+        return abi::errno(abi::ENOMEM);
+    }
+    bounce.resize(want, 0);
+    let block = unix::should_block(UnixSocket::nonblock(socket), flags);
+    loop {
+        match UnixSocket::recv(socket, &mut bounce, flags) {
+            RecvOutcome::Data(count) => {
+                if count > 0 {
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(bounce.as_ptr(), buf as *mut u8, count);
+                    }
+                }
+                return count as u64;
+            }
+            RecvOutcome::Eof => return 0,
+            RecvOutcome::NotConnected => return abi::errno(abi::ENOTCONN),
+            RecvOutcome::WouldBlock => {
+                if !block {
+                    return abi::errno(abi::EAGAIN);
+                }
+                if scheduler::pending_interrupting().is_some() {
+                    scheduler::note_interrupted_syscall(number, true);
+                    return abi::errno(abi::EINTR);
+                }
+                let id = UnixSocket::id(socket);
+                if let Err(error) = scheduler::block_on_pipe(id, PipeDirection::Read, || {
+                    UnixSocket::readable(socket)
+                }) {
+                    return scheduler_errno(error);
+                }
+            }
+        }
+    }
+}
+
+fn socket_send(socket: &SocketRef, buf: u64, len: u64, flags: u32, number: u64) -> u64 {
+    if !unix::flags_supported(flags) {
+        return abi::errno(abi::EOPNOTSUPP);
+    }
+    let len = len as usize;
+    if len > 0 && !scheduler::current_user_readable(buf as usize, len) {
+        return abi::errno(abi::EFAULT);
+    }
+    let kind = UnixSocket::kind(socket);
+    if kind == SocketType::Datagram && len > unix::DGRAM_MAX_BYTES {
+        return abi::errno(abi::EMSGSIZE);
+    }
+    let block = unix::should_block(UnixSocket::nonblock(socket), flags);
+    let chunk = match kind {
+        SocketType::Datagram => len,
+        SocketType::Stream => len.min(SOCKET_CHUNK),
+    };
+    let mut bounce: Vec<u8> = Vec::new();
+    if bounce.try_reserve_exact(chunk).is_err() {
+        return abi::errno(abi::ENOMEM);
+    }
+    bounce.resize(chunk, 0);
+    let mut sent = 0usize;
+    loop {
+        let take = (len - sent).min(chunk);
+        if take > 0 {
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    (buf as usize + sent) as *const u8,
+                    bounce.as_mut_ptr(),
+                    take,
+                );
+            }
+        }
+        let partial = |error: u64| if sent > 0 { sent as u64 } else { error };
+        match UnixSocket::send(socket, &bounce[..take], flags) {
+            SendOutcome::Sent(count) => {
+                sent += count;
+                if sent >= len {
+                    return sent as u64;
+                }
+            }
+            SendOutcome::WouldBlock => {
+                if !block {
+                    return partial(abi::errno(abi::EAGAIN));
+                }
+                if scheduler::pending_interrupting().is_some() {
+                    if sent == 0 {
+                        scheduler::note_interrupted_syscall(number, true);
+                    }
+                    return partial(abi::errno(abi::EINTR));
+                }
+                let id = UnixSocket::id(socket);
+                if let Err(error) = scheduler::block_on_pipe(id, PipeDirection::Write, || {
+                    UnixSocket::writable(socket, take)
+                }) {
+                    return scheduler_errno(error);
+                }
+            }
+            SendOutcome::BrokenPipe => {
+                if unix::raises_sigpipe(flags) {
+                    raise_sigpipe();
+                }
+                return partial(abi::errno(abi::EPIPE));
+            }
+            SendOutcome::NotConnected => return partial(abi::errno(abi::ENOTCONN)),
+            SendOutcome::TooBig => return abi::errno(abi::EMSGSIZE),
+            SendOutcome::NoMemory => return partial(abi::errno(abi::ENOMEM)),
+        }
+    }
+}
+
+fn sys_socket(domain: u64, sock_type: u64, protocol: u64) -> u64 {
+    let spec = match unix::parse_socket_args(domain, sock_type, protocol) {
+        Ok(spec) => spec,
+        Err(error) => return abi::errno(error.errno()),
+    };
+    let id = match scheduler::allocate_pipe() {
+        Ok(id) => id,
+        Err(error) => return scheduler_errno(error),
+    };
+    let socket = UnixSocket::new(id, spec.kind, spec.nonblock);
+    match scheduler::current_install_socket(&socket, spec.cloexec) {
+        Ok(fd) => fd as u64,
+        Err(error) => fd_errno(error),
+    }
+}
+
+fn sys_socketpair(domain: u64, sock_type: u64, protocol: u64, sv: u64) -> u64 {
+    let spec = match unix::parse_socket_args(domain, sock_type, protocol) {
+        Ok(spec) => spec,
+        Err(error) => return abi::errno(error.errno()),
+    };
+    if !scheduler::current_user_writable(sv as usize, size_of::<[i32; 2]>()) {
+        return abi::errno(abi::EFAULT);
+    }
+    let first_id = match scheduler::allocate_pipe() {
+        Ok(id) => id,
+        Err(error) => return scheduler_errno(error),
+    };
+    let second_id = match scheduler::allocate_pipe() {
+        Ok(id) => id,
+        Err(error) => {
+            scheduler::release_pipe(first_id);
+            return scheduler_errno(error);
+        }
+    };
+    let (first, second) = UnixSocket::pair(spec.kind, first_id, second_id, spec.nonblock);
+    let (first_fd, second_fd) =
+        match scheduler::current_install_socket_pair(&first, &second, spec.cloexec) {
+            Ok(pair) => pair,
+            Err(error) => return fd_errno(error),
+        };
+    unsafe {
+        core::ptr::write_unaligned(sv as *mut [i32; 2], [first_fd as i32, second_fd as i32]);
+    }
+    0
+}
+
+fn sys_shutdown(fd: u64, how: u64) -> u64 {
+    let socket = match socket_entry(fd) {
+        Ok(socket) => socket,
+        Err(error) => return error,
+    };
+    match UnixSocket::shutdown(&socket, how as u32) {
+        Ok(()) => 0,
+        Err(error) => abi::errno(error.errno()),
+    }
+}
+
+fn sys_sendto(fd: u64, buf: u64, len: u64, flags: u64, dest: u64, _addrlen: u64) -> u64 {
+    let socket = match socket_entry(fd) {
+        Ok(socket) => socket,
+        Err(error) => return error,
+    };
+    if dest != 0 {
+        return if UnixSocket::state(&socket) == unix::ConnState::Connected {
+            abi::errno(abi::EISCONN)
+        } else {
+            abi::errno(abi::EOPNOTSUPP)
+        };
+    }
+    socket_send(&socket, buf, len, flags as u32, abi::SYS_SENDTO)
+}
+
+fn sys_recvfrom(fd: u64, buf: u64, len: u64, flags: u64, src: u64, addrlen: u64) -> u64 {
+    let socket = match socket_entry(fd) {
+        Ok(socket) => socket,
+        Err(error) => return error,
+    };
+    if src != 0 && (addrlen == 0 || !scheduler::current_user_writable(addrlen as usize, 4)) {
+        return abi::errno(abi::EFAULT);
+    }
+    let result = socket_recv(&socket, buf, len, flags as u32, abi::SYS_RECVFROM);
+    if src != 0 && (result as i64) >= 0 {
+        unsafe { core::ptr::write_unaligned(addrlen as *mut u32, 0) };
+    }
+    result
+}
+
 fn sys_pipe(fds: u64) -> u64 {
     if !scheduler::current_user_writable(fds as usize, size_of::<[i32; 2]>()) {
         return abi::errno(abi::EFAULT);
@@ -820,6 +1128,11 @@ fn sys_dup3(oldfd: u64, newfd: u64, flags: u64) -> u64 {
 
 fn sys_fcntl(fd: u64, command: u64, argument: u64) -> u64 {
     let fd = fd as u32;
+    if command == abi::F_GETFL || command == abi::F_SETFL {
+        if let Ok(FdEntry::Socket(socket)) = scheduler::current_fd_entry(fd) {
+            return socket_status_flags(&socket, command, argument);
+        }
+    }
     match command {
         abi::F_DUPFD | abi::F_DUPFD_CLOEXEC => {
             // The argument is an `int`; a negative minimum or one outside the
@@ -2083,18 +2396,20 @@ fn restore_poll_sigmask(saved: Option<crate::proc::signal::SigSet>) {
     }
 }
 
-fn fd_poll_revents(entry: &FdEntry, events: i16) -> (i16, bool, Option<(usize, PipeDirection)>) {
+type PollSubs = [Option<(usize, PipeDirection)>; 2];
+
+fn fd_poll_revents(entry: &FdEntry, events: i16) -> (i16, bool, PollSubs) {
     match entry {
         FdEntry::Keyboard => {
             let can_read = ps2::cooked_available();
             let r = if can_read { poll::POLLIN | poll::POLLRDNORM } else { 0 };
             let r = r & (events | poll::POLLERR | poll::POLLHUP);
             let wait_kbd = !can_read && (events & (poll::POLLIN | poll::POLLRDNORM)) != 0;
-            (r, wait_kbd, None)
+            (r, wait_kbd, [None, None])
         }
         FdEntry::Console => {
             let r = (poll::POLLOUT | poll::POLLWRNORM) & (events | poll::POLLERR | poll::POLLHUP);
-            (r, false, None)
+            (r, false, [None, None])
         }
         FdEntry::File(file) => {
             let flags = file.flags() & abi::O_ACCMODE;
@@ -2107,7 +2422,7 @@ fn fd_poll_revents(entry: &FdEntry, events: i16) -> (i16, bool, Option<(usize, P
             if writable && (events & (poll::POLLOUT | poll::POLLWRNORM)) != 0 {
                 r |= poll::POLLOUT | poll::POLLWRNORM;
             }
-            (r, false, None)
+            (r, false, [None, None])
         }
         FdEntry::Pipe(end) => {
             let dir = if end.direction() == PipeDirection::Read {
@@ -2129,7 +2444,16 @@ fn fd_poll_revents(entry: &FdEntry, events: i16) -> (i16, bool, Option<(usize, P
             } else {
                 None
             };
-            (r, false, wait_pipe)
+            (r, false, [wait_pipe, None])
+        }
+        FdEntry::Socket(socket) => {
+            let r = UnixSocket::poll_events(socket, events);
+            let id = UnixSocket::id(socket);
+            let want_in = events & (poll::POLLIN | poll::POLLRDNORM) != 0;
+            let want_out = events & (poll::POLLOUT | poll::POLLWRNORM) != 0;
+            let wait_in = if r == 0 && want_in { Some((id, PipeDirection::Read)) } else { None };
+            let wait_out = if r == 0 && want_out { Some((id, PipeDirection::Write)) } else { None };
+            (r, false, [wait_in, wait_out])
         }
     }
 }
@@ -2144,7 +2468,7 @@ fn do_poll(
     loop {
         let mut total: i32 = 0;
         let mut want_kbd = false;
-        let mut pipe_subs = [(0usize, PipeDirection::Read); poll::MAX_POLL_FDS];
+        let mut pipe_subs = [(0usize, PipeDirection::Read); poll::MAX_POLL_FDS * 2];
         let mut pipe_count = 0;
 
         for i in 0..nfds {
@@ -2167,8 +2491,8 @@ fn do_poll(
                     if kbd {
                         want_kbd = true;
                     }
-                    if let Some(sub) = pipe_sub {
-                        if pipe_count < poll::MAX_POLL_FDS {
+                    for sub in pipe_sub.into_iter().flatten() {
+                        if pipe_count < poll::MAX_POLL_FDS * 2 {
                             pipe_subs[pipe_count] = sub;
                             pipe_count += 1;
                         }
@@ -2192,7 +2516,7 @@ fn do_poll(
             return abi::errno(abi::EINTR);
         }
 
-        let pipe_snap: [(usize, PipeDirection); poll::MAX_POLL_FDS] =
+        let pipe_snap: [(usize, PipeDirection); poll::MAX_POLL_FDS * 2] =
             core::array::from_fn(|i| if i < pipe_count { pipe_subs[i] } else { (0, PipeDirection::Read) });
         let pc = pipe_count;
         let kb = want_kbd;
@@ -2201,11 +2525,17 @@ fn do_poll(
             deadline,
             kb,
             &pipe_snap[..pc],
-            move || {
+            || {
                 if kb && ps2::cooked_available() {
                     return true;
                 }
-                false
+                (0..nfds).any(|i| {
+                    pollfds[i].fd >= 0
+                        && match &entries[i] {
+                            None => true,
+                            Some(entry) => fd_poll_revents(entry, pollfds[i].events).0 != 0,
+                        }
+                })
             },
         );
     }
@@ -2365,6 +2695,14 @@ fn write_select_results(
     writefds: u64,
     exceptfds: u64,
 ) -> i32 {
+    let requested = |pointer: u64| -> poll::FdSet {
+        if pointer == 0 {
+            0
+        } else {
+            unsafe { core::ptr::read_unaligned(pointer as *const poll::FdSet) }
+        }
+    };
+    let (rd_in, wr_in, ex_in) = (requested(readfds), requested(writefds), requested(exceptfds));
     let mut rd: poll::FdSet = 0;
     let mut wr: poll::FdSet = 0;
     let mut ex: poll::FdSet = 0;
@@ -2374,15 +2712,15 @@ fn write_select_results(
             continue;
         }
         let fd = pfd.fd as u32;
-        if pfd.revents & poll::READ_EVENTS != 0 {
+        if poll::fdset_isset(rd_in, fd) && pfd.revents & poll::READ_EVENTS != 0 {
             poll::fdset_set(&mut rd, fd);
             total += 1;
         }
-        if pfd.revents & poll::WRITE_EVENTS != 0 {
+        if poll::fdset_isset(wr_in, fd) && pfd.revents & poll::WRITE_EVENTS != 0 {
             poll::fdset_set(&mut wr, fd);
             total += 1;
         }
-        if pfd.revents & poll::EXCEPT_EVENTS != 0 {
+        if poll::fdset_isset(ex_in, fd) && pfd.revents & poll::EXCEPT_EVENTS != 0 {
             poll::fdset_set(&mut ex, fd);
             total += 1;
         }

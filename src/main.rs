@@ -8,6 +8,7 @@ mod drivers;
 mod fs;
 mod init;
 mod mm;
+mod net;
 mod proc;
 mod sync;
 mod syscall;

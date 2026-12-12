@@ -20,7 +20,8 @@ use crate::arch::x86_64::frame::UserContext;
 use crate::arch::x86_64::gdt;
 use crate::arch::x86_64::syscall::SyscallFrame;
 use crate::drivers::tty::{TtySignal, TtyState};
-use crate::fs::fd::{DupOutcome, FdEntry, FdError, FdFlags, FdTable, FileDescription};
+use crate::fs::fd::{DupOutcome, FdEntry, FdError, FdFlags, FdTable, FileDescription, FD_CLOEXEC};
+use crate::net::unix::SocketRef;
 use crate::fs::pipe::PipeDirection;
 use crate::mm::address_space::AddressSpace;
 use crate::mm::user_memory::{MapError, SharedMemory, UserMemory};
@@ -38,7 +39,7 @@ pub const SIG_UNBLOCK: u64 = 1;
 pub const SIG_SETMASK: u64 = 2;
 
 /// Fixed number of pipes that can have tasks blocked on them at once.
-pub const MAX_PIPES: usize = 32;
+pub const MAX_PIPES: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchedulerError {
@@ -1767,6 +1768,44 @@ pub fn current_install_pipe(
             }
         };
         Ok((read_fd, write_fd))
+    });
+    drop(rollback);
+    result
+}
+
+pub fn current_install_socket(socket: &SocketRef, cloexec: bool) -> Result<u32, FdError> {
+    with_current_files(|files| {
+        let fd = files.install(FdEntry::Socket(socket.clone()))?;
+        if cloexec {
+            files.set_fd_flags(fd, FD_CLOEXEC)?;
+        }
+        Ok(fd)
+    })
+}
+
+pub fn current_install_socket_pair(
+    first: &SocketRef,
+    second: &SocketRef,
+    cloexec: bool,
+) -> Result<(u32, u32), FdError> {
+    let mut rollback: Option<FdEntry> = None;
+    let result = with_current_files(|files| {
+        if files.free_count() < 2 {
+            return Err(FdError::NoFreeFd);
+        }
+        let first_fd = files.install(FdEntry::Socket(first.clone()))?;
+        let second_fd = match files.install(FdEntry::Socket(second.clone())) {
+            Ok(fd) => fd,
+            Err(_) => {
+                rollback = files.take(first_fd).ok();
+                return Err(FdError::NoFreeFd);
+            }
+        };
+        if cloexec {
+            files.set_fd_flags(first_fd, FD_CLOEXEC)?;
+            files.set_fd_flags(second_fd, FD_CLOEXEC)?;
+        }
+        Ok((first_fd, second_fd))
     });
     drop(rollback);
     result

@@ -64,14 +64,14 @@ pub fn set_hooks(wake: fn(usize, PipeDirection), release: fn(usize)) {
     *HOOKS.lock() = Some(PipeHooks { wake, release });
 }
 
-fn notify_wake(id: usize, direction: PipeDirection) {
+pub fn notify_wake(id: usize, direction: PipeDirection) {
     let hook = HOOKS.lock().as_ref().map(|hooks| hooks.wake);
     if let Some(wake) = hook {
         wake(id, direction);
     }
 }
 
-fn notify_release(id: usize) {
+pub fn notify_release(id: usize) {
     let hook = HOOKS.lock().as_ref().map(|hooks| hooks.release);
     if let Some(release) = hook {
         release(id);

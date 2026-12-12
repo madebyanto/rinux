@@ -24,6 +24,12 @@ use hosttest::syscall_abi::{
     FUTEX_CMD_MASK, FUTEX_WAIT, FUTEX_WAKE, FUTEX_FD, FUTEX_REQUEUE, FUTEX_CMP_REQUEUE,
     FUTEX_WAKE_OP, FUTEX_LOCK_PI, FUTEX_UNLOCK_PI, FUTEX_TRYLOCK_PI, FUTEX_WAIT_BITSET,
     FUTEX_WAKE_BITSET, FUTEX_PRIVATE_FLAG, FUTEX_CLOCK_REALTIME, FUTEX_BITSET_MATCH_ANY,
+    SYS_FSTAT, SYS_SOCKET, SYS_CONNECT, SYS_ACCEPT, SYS_SENDTO, SYS_RECVFROM, SYS_SHUTDOWN,
+    SYS_BIND, SYS_LISTEN, SYS_GETSOCKNAME, SYS_GETPEERNAME, SYS_SOCKETPAIR, SYS_ACCEPT4,
+    AF_UNIX, AF_LOCAL, AF_INET, SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET, SOCK_NONBLOCK,
+    SOCK_CLOEXEC, SOCK_TYPE_MASK, SHUT_RD, SHUT_WR, SHUT_RDWR, MSG_PEEK, MSG_DONTWAIT,
+    MSG_NOSIGNAL, EAFNOSUPPORT, EADDRINUSE, EADDRNOTAVAIL, ENOTCONN, ECONNREFUSED, EISCONN,
+    EPROTONOSUPPORT, ESOCKTNOSUPPORT, ENOTSOCK, EMSGSIZE, S_IFMT, S_IFSOCK, S_IFIFO, S_IFCHR,
 };
 
 #[test]
@@ -161,7 +167,7 @@ fn namespace_syscalls_use_linux_numbers_and_errnos() {
 
 #[test]
 fn rejects_unknown_syscall_numbers() {
-    assert_eq!(classify(5), None);
+    assert_eq!(classify(54), None);
     assert_eq!(classify(58), None);
     assert_eq!(classify(100), None);
     assert_eq!(classify(u64::MAX), None);
@@ -344,4 +350,53 @@ fn classifies_futex_and_defines_its_constants() {
     assert_eq!(FUTEX_PRIVATE_FLAG, 0x80);
     assert_eq!(FUTEX_CLOCK_REALTIME, 0x100);
     assert_eq!(FUTEX_BITSET_MATCH_ANY, 0xffff_ffff);
+}
+
+#[test]
+fn classifies_socket_syscalls_and_defines_their_constants() {
+    let numbers = [
+        (SYS_FSTAT, 5, Syscall::Fstat),
+        (SYS_SOCKET, 41, Syscall::Socket),
+        (SYS_CONNECT, 42, Syscall::Connect),
+        (SYS_ACCEPT, 43, Syscall::Accept),
+        (SYS_SENDTO, 44, Syscall::Sendto),
+        (SYS_RECVFROM, 45, Syscall::Recvfrom),
+        (SYS_SHUTDOWN, 48, Syscall::Shutdown),
+        (SYS_BIND, 49, Syscall::Bind),
+        (SYS_LISTEN, 50, Syscall::Listen),
+        (SYS_GETSOCKNAME, 51, Syscall::Getsockname),
+        (SYS_GETPEERNAME, 52, Syscall::Getpeername),
+        (SYS_SOCKETPAIR, 53, Syscall::Socketpair),
+        (SYS_ACCEPT4, 288, Syscall::Accept4),
+    ];
+    for (constant, number, syscall) in numbers {
+        assert_eq!(constant, number);
+        assert_eq!(classify(number), Some(syscall));
+    }
+}
+
+#[test]
+fn socket_domains_types_flags_and_errors_match_linux() {
+    assert_eq!((AF_UNIX, AF_LOCAL, AF_INET), (1, 1, 2));
+    assert_eq!((SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET), (1, 2, 5));
+    assert_eq!(SOCK_TYPE_MASK, 0xf);
+    assert_eq!(SOCK_NONBLOCK, 0o4000);
+    assert_eq!(SOCK_CLOEXEC, 0o2000000);
+    assert_eq!(SOCK_NONBLOCK, O_NONBLOCK as u64);
+    assert_eq!(SOCK_CLOEXEC, O_CLOEXEC as u64);
+    assert_eq!((SHUT_RD, SHUT_WR, SHUT_RDWR), (0, 1, 2));
+    assert_eq!((MSG_PEEK, MSG_DONTWAIT, MSG_NOSIGNAL), (0x02, 0x40, 0x4000));
+    assert_eq!(EAFNOSUPPORT, 97);
+    assert_eq!(EADDRINUSE, 98);
+    assert_eq!(EADDRNOTAVAIL, 99);
+    assert_eq!(ENOTCONN, 107);
+    assert_eq!(ECONNREFUSED, 111);
+    assert_eq!(EISCONN, 106);
+    assert_eq!(EPROTONOSUPPORT, 93);
+    assert_eq!(ESOCKTNOSUPPORT, 94);
+    assert_eq!(EOPNOTSUPP, 95);
+    assert_eq!(ENOTSOCK, 88);
+    assert_eq!(EMSGSIZE, 90);
+    assert_eq!(S_IFSOCK | 0o777, 0o140777);
+    assert_eq!((S_IFMT, S_IFIFO, S_IFCHR), (0o170000, 0o010000, 0o020000));
 }

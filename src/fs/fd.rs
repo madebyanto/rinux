@@ -1,4 +1,5 @@
 use super::pipe::PipeEnd;
+use crate::net::unix::SocketRef;
 use super::vfs::{File, NodeId, O_APPEND, O_CLOEXEC, O_NONBLOCK};
 use crate::sync::SpinLock;
 use alloc::sync::Arc;
@@ -111,6 +112,7 @@ pub enum FdEntry {
     /// inherit both ends and why an end closes only when every descriptor
     /// referring to it is gone.
     Pipe(Arc<PipeEnd>),
+    Socket(SocketRef),
 }
 
 impl FdEntry {
@@ -129,6 +131,7 @@ impl PartialEq for FdEntry {
             (FdEntry::Keyboard, FdEntry::Keyboard) | (FdEntry::Console, FdEntry::Console) => true,
             (FdEntry::File(left), FdEntry::File(right)) => Arc::ptr_eq(left, right),
             (FdEntry::Pipe(left), FdEntry::Pipe(right)) => Arc::ptr_eq(left, right),
+            (FdEntry::Socket(left), FdEntry::Socket(right)) => Arc::ptr_eq(left, right),
             _ => false,
         }
     }
@@ -143,6 +146,7 @@ impl fmt::Debug for FdEntry {
             FdEntry::Console => formatter.write_str("Console"),
             FdEntry::File(file) => formatter.debug_tuple("File").field(file).finish(),
             FdEntry::Pipe(end) => formatter.debug_tuple("Pipe").field(end).finish(),
+            FdEntry::Socket(_) => formatter.write_str("Socket"),
         }
     }
 }

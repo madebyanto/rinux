@@ -34,6 +34,42 @@ pub const SYS_SET_TID_ADDRESS: u64 = 218;
 pub const SYS_EXIT_GROUP: u64 = 231;
 pub const SYS_TGKILL: u64 = 234;
 pub const SYS_FUTEX: u64 = 202;
+pub const SYS_FSTAT: u64 = 5;
+pub const SYS_SOCKET: u64 = 41;
+pub const SYS_CONNECT: u64 = 42;
+pub const SYS_ACCEPT: u64 = 43;
+pub const SYS_SENDTO: u64 = 44;
+pub const SYS_RECVFROM: u64 = 45;
+pub const SYS_SHUTDOWN: u64 = 48;
+pub const SYS_BIND: u64 = 49;
+pub const SYS_LISTEN: u64 = 50;
+pub const SYS_GETSOCKNAME: u64 = 51;
+pub const SYS_GETPEERNAME: u64 = 52;
+pub const SYS_SOCKETPAIR: u64 = 53;
+pub const SYS_ACCEPT4: u64 = 288;
+pub const AF_UNIX: u64 = 1;
+#[allow(dead_code)]
+pub const AF_LOCAL: u64 = 1;
+#[allow(dead_code)]
+pub const AF_INET: u64 = 2;
+pub const SOCK_STREAM: u64 = 1;
+pub const SOCK_DGRAM: u64 = 2;
+#[allow(dead_code)]
+pub const SOCK_SEQPACKET: u64 = 5;
+pub const SOCK_TYPE_MASK: u64 = 0xf;
+pub const SOCK_NONBLOCK: u64 = 0o4000;
+pub const SOCK_CLOEXEC: u64 = 0o2000000;
+pub const SHUT_RD: u32 = 0;
+pub const SHUT_WR: u32 = 1;
+pub const SHUT_RDWR: u32 = 2;
+pub const MSG_PEEK: u32 = 0x02;
+pub const MSG_DONTWAIT: u32 = 0x40;
+pub const MSG_NOSIGNAL: u32 = 0x4000;
+#[allow(dead_code)]
+pub const S_IFMT: u32 = 0o170000;
+pub const S_IFSOCK: u32 = 0o140000;
+pub const S_IFIFO: u32 = 0o010000;
+pub const S_IFCHR: u32 = 0o020000;
 pub const CLONE_SYSVSEM: u64 = 0x0004_0000;
 pub const CLONE_DETACHED: u64 = 0x0040_0000;
 pub const FUTEX_CMD_MASK: u32 = 0x7f;
@@ -154,6 +190,19 @@ pub const ENOSYS: i64 = 38;
 pub const EOPNOTSUPP: i64 = 95;
 pub const ENOTTY: i64 = 25;
 pub const ETIMEDOUT: i64 = 110;
+pub const ENOTSOCK: i64 = 88;
+pub const EMSGSIZE: i64 = 90;
+pub const EPROTONOSUPPORT: i64 = 93;
+pub const ESOCKTNOSUPPORT: i64 = 94;
+pub const EAFNOSUPPORT: i64 = 97;
+#[allow(dead_code)]
+pub const EADDRINUSE: i64 = 98;
+#[allow(dead_code)]
+pub const EADDRNOTAVAIL: i64 = 99;
+pub const EISCONN: i64 = 106;
+pub const ENOTCONN: i64 = 107;
+#[allow(dead_code)]
+pub const ECONNREFUSED: i64 = 111;
 
 /// `open` flags live in the VFS layer so filesystem code can use them too.
 #[allow(unused_imports)]
@@ -283,6 +332,19 @@ pub enum Syscall {
     Tkill,
     Tgkill,
     Futex,
+    Fstat,
+    Socket,
+    Connect,
+    Accept,
+    Sendto,
+    Recvfrom,
+    Shutdown,
+    Bind,
+    Listen,
+    Getsockname,
+    Getpeername,
+    Socketpair,
+    Accept4,
 }
 
 pub fn classify(number: u64) -> Option<Syscall> {
@@ -362,6 +424,19 @@ pub fn classify(number: u64) -> Option<Syscall> {
         SYS_TKILL => Some(Syscall::Tkill),
         SYS_TGKILL => Some(Syscall::Tgkill),
         SYS_FUTEX => Some(Syscall::Futex),
+        SYS_FSTAT => Some(Syscall::Fstat),
+        SYS_SOCKET => Some(Syscall::Socket),
+        SYS_CONNECT => Some(Syscall::Connect),
+        SYS_ACCEPT => Some(Syscall::Accept),
+        SYS_SENDTO => Some(Syscall::Sendto),
+        SYS_RECVFROM => Some(Syscall::Recvfrom),
+        SYS_SHUTDOWN => Some(Syscall::Shutdown),
+        SYS_BIND => Some(Syscall::Bind),
+        SYS_LISTEN => Some(Syscall::Listen),
+        SYS_GETSOCKNAME => Some(Syscall::Getsockname),
+        SYS_GETPEERNAME => Some(Syscall::Getpeername),
+        SYS_SOCKETPAIR => Some(Syscall::Socketpair),
+        SYS_ACCEPT4 => Some(Syscall::Accept4),
         _ => None,
     }
 }
