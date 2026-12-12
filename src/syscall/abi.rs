@@ -33,6 +33,24 @@ pub const SYS_TKILL: u64 = 200;
 pub const SYS_SET_TID_ADDRESS: u64 = 218;
 pub const SYS_EXIT_GROUP: u64 = 231;
 pub const SYS_TGKILL: u64 = 234;
+pub const SYS_FUTEX: u64 = 202;
+pub const CLONE_SYSVSEM: u64 = 0x0004_0000;
+pub const CLONE_DETACHED: u64 = 0x0040_0000;
+pub const FUTEX_CMD_MASK: u32 = 0x7f;
+pub const FUTEX_WAIT: u32 = 0;
+pub const FUTEX_WAKE: u32 = 1;
+pub const FUTEX_FD: u32 = 2;
+pub const FUTEX_REQUEUE: u32 = 3;
+pub const FUTEX_CMP_REQUEUE: u32 = 4;
+pub const FUTEX_WAKE_OP: u32 = 5;
+pub const FUTEX_LOCK_PI: u32 = 6;
+pub const FUTEX_UNLOCK_PI: u32 = 7;
+pub const FUTEX_TRYLOCK_PI: u32 = 8;
+pub const FUTEX_WAIT_BITSET: u32 = 9;
+pub const FUTEX_WAKE_BITSET: u32 = 10;
+pub const FUTEX_PRIVATE_FLAG: u32 = 0x80;
+pub const FUTEX_CLOCK_REALTIME: u32 = 0x100;
+pub const FUTEX_BITSET_MATCH_ANY: u32 = 0xffff_ffff;
 pub const CLONE_VM: u64 = 0x0000_0100;
 pub const CLONE_FS: u64 = 0x0000_0200;
 pub const CLONE_FILES: u64 = 0x0000_0400;
@@ -135,6 +153,7 @@ pub const ENAMETOOLONG: i64 = 36;
 pub const ENOSYS: i64 = 38;
 pub const EOPNOTSUPP: i64 = 95;
 pub const ENOTTY: i64 = 25;
+pub const ETIMEDOUT: i64 = 110;
 
 /// `open` flags live in the VFS layer so filesystem code can use them too.
 #[allow(unused_imports)]
@@ -263,6 +282,7 @@ pub enum Syscall {
     ExitGroup,
     Tkill,
     Tgkill,
+    Futex,
 }
 
 pub fn classify(number: u64) -> Option<Syscall> {
@@ -341,6 +361,7 @@ pub fn classify(number: u64) -> Option<Syscall> {
         SYS_EXIT_GROUP => Some(Syscall::ExitGroup),
         SYS_TKILL => Some(Syscall::Tkill),
         SYS_TGKILL => Some(Syscall::Tgkill),
+        SYS_FUTEX => Some(Syscall::Futex),
         _ => None,
     }
 }

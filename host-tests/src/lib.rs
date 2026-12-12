@@ -68,6 +68,8 @@ pub mod queue;
 pub mod dispatch;
 #[path = "../../src/proc/reap.rs"]
 pub mod reap;
+#[path = "../../src/proc/futex.rs"]
+pub mod futex;
 #[path = "../../src/proc/signal.rs"]
 pub mod signal;
 #[path = "../../src/mm/uaccess.rs"]

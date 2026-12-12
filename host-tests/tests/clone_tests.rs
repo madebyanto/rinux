@@ -112,8 +112,6 @@ fn unknown_and_unsupported_flags_are_rejected() {
         0x0000_2000,
         0x0000_4000,
         0x0002_0000,
-        0x0004_0000,
-        0x0040_0000,
         0x0080_0000,
         0x0200_0000,
         0x4000_0000,
@@ -126,6 +124,26 @@ fn unknown_and_unsupported_flags_are_rejected() {
             "flag {flag:#x}"
         );
     }
+}
+
+#[test]
+fn sysvsem_and_detached_are_accepted_as_noops() {
+    assert_eq!(CLONE_SYSVSEM, 0x0004_0000);
+    assert_eq!(CLONE_DETACHED, 0x0040_0000);
+    let plain = parse_clone(THREAD_FLAGS, STACK, TLS).expect("plain thread");
+    let glibc = parse_clone(THREAD_FLAGS | CLONE_SYSVSEM, STACK, TLS).expect("glibc thread");
+    let musl = parse_clone(THREAD_FLAGS | CLONE_SYSVSEM | CLONE_DETACHED, STACK, TLS)
+        .expect("musl thread");
+    assert_eq!(plain, glibc);
+    assert_eq!(plain, musl);
+    assert_eq!(
+        parse_clone(CLONE_DETACHED, 0, 0).expect("detached fork"),
+        parse_clone(0, 0, 0).expect("plain fork")
+    );
+    assert_eq!(
+        parse_clone(CLONE_SYSVSEM | CLONE_THREAD, STACK, 0),
+        Err(CloneError::Invalid)
+    );
 }
 
 #[test]

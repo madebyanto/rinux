@@ -1,6 +1,7 @@
 use super::context::{self, Context};
 use super::cred::{self, CredError, Credentials, DEFAULT_UMASK};
 use super::dispatch::{self, Slot};
+use super::futex::{self, FutexError, FutexKey, FutexTable, WaitOutcome};
 use super::pid::{Pid, PidAllocator, INIT_PID};
 use super::process::{
     ChildSpec, ExitStatus, InterruptedSyscall, Process, ProcessState, SignalState, TaskEntry,
@@ -127,6 +128,7 @@ struct Scheduler {
     reap: ReapList,
     keyboard_waiters: PidQueue,
     pipe_waiters: [PipeWaiters; MAX_PIPES],
+    futex: FutexTable,
     ticks_remaining: u32,
     timeslice_ticks: u32,
     ticks: u64,
@@ -149,6 +151,7 @@ impl Scheduler {
             reap: ReapList::new(),
             keyboard_waiters: PidQueue::new(),
             pipe_waiters: core::array::from_fn(|_| PipeWaiters::new()),
+            futex: FutexTable::new(),
             ticks_remaining: timeslice_ticks,
             timeslice_ticks,
             ticks: 0,
@@ -267,6 +270,16 @@ impl Scheduler {
         let kill = Siginfo::kernel(Signal::KILL, signal::SI_KERNEL, 0);
         for pid in siblings.iter().take(count).flatten() {
             let _ = self.queue_signal(*pid, Signal::KILL, kill);
+        }
+    }
+
+    fn wake_futex_waiter(&mut self, pid: Pid) {
+        if let Some(process) = self.process_mut(pid) {
+            if process.state == ProcessState::Blocked {
+                process.state = ProcessState::Ready;
+                process.wake_at = None;
+                let _ = self.ready.push(pid);
+            }
         }
     }
 
@@ -720,8 +733,108 @@ fn store_tid(address: u64, tid: Pid) -> bool {
     true
 }
 
-fn futex_wake(_address: u64, _count: u32) -> usize {
-    0
+fn futex_wake(address: u64, count: usize) -> usize {
+    match futex_key(address) {
+        Ok(key) => futex_wake_key(key, count, crate::syscall::abi::FUTEX_BITSET_MATCH_ANY),
+        Err(_) => 0,
+    }
+}
+
+pub fn futex_key(address: u64) -> Result<FutexKey, FutexError> {
+    let space = current_memory().map_or(0, |memory| memory.root());
+    FutexKey::new(space, address)
+}
+
+pub fn futex_prepare_wait(key: FutexKey, bitset: u32) -> Result<Pid, FutexError> {
+    cpu::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let scheduler = guard.as_mut().ok_or(FutexError::Full)?;
+        let pid = scheduler.current.ok_or(FutexError::Full)?;
+        scheduler.futex.enqueue(key, pid, bitset)?;
+        Ok(pid)
+    })
+}
+
+pub fn futex_cancel(pid: Pid) -> bool {
+    cpu::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        guard
+            .as_mut()
+            .map_or(false, |scheduler| scheduler.futex.remove(pid))
+    })
+}
+
+pub fn futex_sleep(pid: Pid, deadline: Option<u64>) -> WaitOutcome {
+    let flags = cpu::read_rflags();
+    cpu::disable_interrupts();
+    let outcome = loop {
+        let decision = {
+            let mut guard = SCHEDULER.lock();
+            match guard.as_mut() {
+                None => WaitOutcome::Woken,
+                Some(scheduler) => {
+                    let outcome = futex::wait_outcome(
+                        scheduler.futex.contains(pid),
+                        scheduler.interrupting_signal(pid).is_some(),
+                        deadline.map_or(false, |limit| scheduler.ticks >= limit),
+                    );
+                    if matches!(outcome, WaitOutcome::Interrupted | WaitOutcome::TimedOut) {
+                        scheduler.futex.remove(pid);
+                    }
+                    if let Some(process) = scheduler.process_mut(pid) {
+                        if outcome == WaitOutcome::Sleep {
+                            process.wake_at = deadline;
+                            process.state = ProcessState::Blocked;
+                        } else {
+                            process.wake_at = None;
+                        }
+                    }
+                    outcome
+                }
+            }
+        };
+        if decision != WaitOutcome::Sleep {
+            break decision;
+        }
+        schedule();
+    };
+    cpu::restore_rflags(flags);
+    outcome
+}
+
+pub fn futex_wake_key(key: FutexKey, max_wake: usize, bitset: u32) -> usize {
+    cpu::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let Some(scheduler) = guard.as_mut() else {
+            return 0;
+        };
+        let woken = scheduler.futex.wake(key, max_wake, bitset);
+        for pid in woken.as_slice() {
+            scheduler.wake_futex_waiter(*pid);
+        }
+        woken.len()
+    })
+}
+
+pub fn futex_requeue_keys(
+    source: FutexKey,
+    target: FutexKey,
+    max_wake: usize,
+    max_requeue: usize,
+) -> usize {
+    cpu::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let Some(scheduler) = guard.as_mut() else {
+            return 0;
+        };
+        let result = scheduler
+            .futex
+            .requeue(source, target, max_wake, max_requeue);
+        for pid in result.woken.as_slice() {
+            scheduler.wake_futex_waiter(*pid);
+        }
+        result.total()
+    })
 }
 
 pub fn child_first_run() {

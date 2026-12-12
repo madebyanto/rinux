@@ -6,7 +6,8 @@ use crate::mm::user_memory::SharedMemory;
 use crate::sync::SpinLock;
 use crate::syscall::abi::{
     CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_FILES, CLONE_FS, CLONE_PARENT,
-    CLONE_PARENT_SETTID, CLONE_SETTLS, CLONE_SIGHAND, CLONE_THREAD, CLONE_VM, CSIGNAL,
+    CLONE_PARENT_SETTID, CLONE_SETTLS, CLONE_SIGHAND, CLONE_SYSVSEM, CLONE_THREAD, CLONE_VM,
+    CLONE_DETACHED, CSIGNAL,
 };
 use alloc::sync::Arc;
 
@@ -111,7 +112,9 @@ pub const CLONE_SUPPORTED: u64 = CLONE_VM
     | CLONE_SETTLS
     | CLONE_PARENT_SETTID
     | CLONE_CHILD_CLEARTID
-    | CLONE_CHILD_SETTID;
+    | CLONE_CHILD_SETTID
+    | CLONE_SYSVSEM
+    | CLONE_DETACHED;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloneError {

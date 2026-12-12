@@ -1,6 +1,7 @@
 pub mod context;
 pub mod cred;
 pub mod dispatch;
+pub mod futex;
 pub mod pid;
 pub mod process;
 pub mod queue;

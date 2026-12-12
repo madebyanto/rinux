@@ -20,7 +20,10 @@ use hosttest::syscall_abi::{
     SYS_CHMOD, SYS_FCHMOD, SYS_CHOWN, SYS_FCHOWN, SYS_LCHOWN, SYS_FCHOWNAT, SYS_FCHMODAT,
     SYS_UTIMENSAT, AT_EMPTY_PATH, UTIME_NOW, UTIME_OMIT,
     SYS_ARCH_PRCTL, SYS_GETTID, ARCH_SET_FS, ARCH_GET_FS,
-    SYS_EXIT_GROUP, SYS_SET_TID_ADDRESS, SYS_TGKILL, SYS_TKILL,
+    SYS_EXIT_GROUP, SYS_SET_TID_ADDRESS, SYS_TGKILL, SYS_TKILL, SYS_FUTEX, ETIMEDOUT,
+    FUTEX_CMD_MASK, FUTEX_WAIT, FUTEX_WAKE, FUTEX_FD, FUTEX_REQUEUE, FUTEX_CMP_REQUEUE,
+    FUTEX_WAKE_OP, FUTEX_LOCK_PI, FUTEX_UNLOCK_PI, FUTEX_TRYLOCK_PI, FUTEX_WAIT_BITSET,
+    FUTEX_WAKE_BITSET, FUTEX_PRIVATE_FLAG, FUTEX_CLOCK_REALTIME, FUTEX_BITSET_MATCH_ANY,
 };
 
 #[test]
@@ -314,4 +317,31 @@ fn classifies_clone_and_thread_group_syscalls() {
     assert_eq!(classify(SYS_SET_TID_ADDRESS), Some(Syscall::SetTidAddress));
     assert_eq!(classify(SYS_EXIT_GROUP), Some(Syscall::ExitGroup));
     assert_eq!(classify(SYS_TGKILL), Some(Syscall::Tgkill));
+}
+
+#[test]
+fn classifies_futex_and_defines_its_constants() {
+    assert_eq!(SYS_FUTEX, 202);
+    assert_eq!(classify(SYS_FUTEX), Some(Syscall::Futex));
+    assert_eq!(ETIMEDOUT, 110);
+    assert_eq!(FUTEX_CMD_MASK, 0x7f);
+    assert_eq!(
+        [
+            FUTEX_WAIT,
+            FUTEX_WAKE,
+            FUTEX_FD,
+            FUTEX_REQUEUE,
+            FUTEX_CMP_REQUEUE,
+            FUTEX_WAKE_OP,
+            FUTEX_LOCK_PI,
+            FUTEX_UNLOCK_PI,
+            FUTEX_TRYLOCK_PI,
+            FUTEX_WAIT_BITSET,
+            FUTEX_WAKE_BITSET,
+        ],
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    );
+    assert_eq!(FUTEX_PRIVATE_FLAG, 0x80);
+    assert_eq!(FUTEX_CLOCK_REALTIME, 0x100);
+    assert_eq!(FUTEX_BITSET_MATCH_ANY, 0xffff_ffff);
 }

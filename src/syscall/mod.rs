@@ -18,6 +18,7 @@ use crate::fs::vfs::{File, FileType, VfsError};
 use crate::mm::uaccess;
 use crate::mm::user_memory::MapError;
 use crate::mm::vma;
+use crate::proc::futex::{self, WaitOutcome};
 use crate::proc::scheduler::{self, ForkError, SchedulerError, SignalError, WaitResult};
 use crate::proc::signal::{
     self, SigAction, SigSet, Signal, SignalFrame, StackRange,
@@ -91,6 +92,7 @@ fn dispatch(frame: &mut SyscallFrame) -> u64 {
         Some(abi::Syscall::ExitGroup) => sys_exit_group(arg0),
         Some(abi::Syscall::Tkill) => sys_tkill(arg0, arg1),
         Some(abi::Syscall::Tgkill) => sys_tgkill(arg0, arg1, arg2),
+        Some(abi::Syscall::Futex) => sys_futex(arg0, arg1, arg2, frame.r10, frame.r8, frame.r9),
         Some(abi::Syscall::ArchPrctl) => sys_arch_prctl(arg0, arg1),
         Some(abi::Syscall::Fork) => sys_fork(frame),
         Some(abi::Syscall::Execve) => sys_execve(frame, arg0, arg1, arg2),
@@ -1115,6 +1117,135 @@ fn signal_arg(signal: u64) -> Result<Option<Signal>, u64> {
     match u8::try_from(raw_signal).ok().and_then(Signal::from_u8) {
         Some(signal) => Ok(Some(signal)),
         None => Err(abi::errno(abi::EINVAL)),
+    }
+}
+
+fn futex_word(address: u64) -> Option<u32> {
+    if !scheduler::current_user_readable(address as usize, size_of::<u32>()) {
+        return None;
+    }
+    Some(unsafe { core::ptr::read_volatile(address as *const u32) })
+}
+
+fn futex_error(error: futex::FutexError) -> u64 {
+    match error {
+        futex::FutexError::Misaligned | futex::FutexError::BadBitset => abi::errno(abi::EINVAL),
+        futex::FutexError::Full | futex::FutexError::AlreadyWaiting => abi::errno(abi::ENOMEM),
+    }
+}
+
+fn futex_deadline(cmd: u32, timeout: u64) -> Result<Option<u64>, u64> {
+    if timeout == 0 {
+        return Ok(None);
+    }
+    if !scheduler::current_user_readable(timeout as usize, size_of::<poll::TimeSpec>()) {
+        return Err(abi::errno(abi::EFAULT));
+    }
+    let spec = unsafe { core::ptr::read_unaligned(timeout as *const poll::TimeSpec) };
+    match poll::timespec_to_ms(&spec) {
+        None => Err(abi::errno(abi::EINVAL)),
+        Some(ms) => Ok(Some(futex::wait_deadline(
+            cmd == abi::FUTEX_WAIT_BITSET,
+            scheduler::current_ticks(),
+            ms as u64,
+        ))),
+    }
+}
+
+fn futex_wait(cmd: u32, uaddr: u64, val: u64, timeout: u64, val3: u64) -> u64 {
+    let bitset = match futex::bitset_for(cmd, val3 as u32) {
+        Ok(bitset) => bitset,
+        Err(error) => return futex_error(error),
+    };
+    let key = match scheduler::futex_key(uaddr) {
+        Ok(key) => key,
+        Err(error) => return futex_error(error),
+    };
+    if futex_word(uaddr).is_none() {
+        return abi::errno(abi::EFAULT);
+    }
+    let deadline = match futex_deadline(cmd, timeout) {
+        Ok(deadline) => deadline,
+        Err(error) => return error,
+    };
+    let expected = val as u32;
+    if futex_word(uaddr) != Some(expected) {
+        return abi::errno(abi::EAGAIN);
+    }
+    let pid = match scheduler::futex_prepare_wait(key, bitset) {
+        Ok(pid) => pid,
+        Err(error) => return futex_error(error),
+    };
+    if futex_word(uaddr) != Some(expected) {
+        return if scheduler::futex_cancel(pid) {
+            abi::errno(abi::EAGAIN)
+        } else {
+            0
+        };
+    }
+    match scheduler::futex_sleep(pid, deadline) {
+        WaitOutcome::Woken => 0,
+        WaitOutcome::TimedOut => abi::errno(abi::ETIMEDOUT),
+        WaitOutcome::Interrupted | WaitOutcome::Sleep => {
+            scheduler::note_interrupted_syscall(abi::SYS_FUTEX, timeout == 0);
+            abi::errno(abi::EINTR)
+        }
+    }
+}
+
+fn futex_wake_call(cmd: u32, uaddr: u64, val: u64, val3: u64) -> u64 {
+    let bitset = match futex::bitset_for(cmd, val3 as u32) {
+        Ok(bitset) => bitset,
+        Err(error) => return futex_error(error),
+    };
+    let key = match scheduler::futex_key(uaddr) {
+        Ok(key) => key,
+        Err(error) => return futex_error(error),
+    };
+    if futex_word(uaddr).is_none() {
+        return abi::errno(abi::EFAULT);
+    }
+    scheduler::futex_wake_key(key, futex::count_arg(val), bitset) as u64
+}
+
+fn futex_requeue(cmd: u32, uaddr: u64, val: u64, val2: u64, uaddr2: u64, val3: u64) -> u64 {
+    let source = match scheduler::futex_key(uaddr) {
+        Ok(key) => key,
+        Err(error) => return futex_error(error),
+    };
+    let target = match scheduler::futex_key(uaddr2) {
+        Ok(key) => key,
+        Err(error) => return futex_error(error),
+    };
+    let Some(current) = futex_word(uaddr) else {
+        return abi::errno(abi::EFAULT);
+    };
+    if futex_word(uaddr2).is_none() {
+        return abi::errno(abi::EFAULT);
+    }
+    if cmd == abi::FUTEX_CMP_REQUEUE && current != val3 as u32 {
+        return abi::errno(abi::EAGAIN);
+    }
+    scheduler::futex_requeue_keys(source, target, futex::count_arg(val), futex::count_arg(val2))
+        as u64
+}
+
+fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, val3: u64) -> u64 {
+    let Some(op) = futex::parse_op(op as u32) else {
+        return abi::errno(abi::ENOSYS);
+    };
+    match op.cmd {
+        abi::FUTEX_WAIT | abi::FUTEX_WAIT_BITSET => futex_wait(op.cmd, uaddr, val, timeout, val3),
+        abi::FUTEX_WAKE | abi::FUTEX_WAKE_BITSET => futex_wake_call(op.cmd, uaddr, val, val3),
+        abi::FUTEX_REQUEUE | abi::FUTEX_CMP_REQUEUE => {
+            futex_requeue(op.cmd, uaddr, val, timeout, uaddr2, val3)
+        }
+        abi::FUTEX_FD
+        | abi::FUTEX_WAKE_OP
+        | abi::FUTEX_LOCK_PI
+        | abi::FUTEX_UNLOCK_PI
+        | abi::FUTEX_TRYLOCK_PI => abi::errno(abi::ENOSYS),
+        _ => abi::errno(abi::ENOSYS),
     }
 }
 
